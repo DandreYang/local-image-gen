@@ -13,6 +13,7 @@ import unittest
 import warnings
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -150,6 +151,56 @@ class CandidateTests(unittest.TestCase):
         with patch.object(candidate, "_read_source", side_effect=read):
             with self.assertRaises(candidate.CandidateError):
                 self.build()
+        self.assertFalse(self.output.exists())
+
+    def test_windows_path_and_descriptor_change_times_can_differ(self):
+        original_fstat = os.fstat
+        def fstat(fd):
+            info = original_fstat(fd)
+            fields = {name: getattr(info, name) for name in (
+                "st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")}
+            fields["st_birthtime_ns"] = getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+            fields["st_ctime_ns"] += 1
+            return SimpleNamespace(**fields)
+        with patch.object(candidate.sys, "platform", "win32"), patch.object(candidate.os, "fstat", side_effect=fstat):
+            data, _ = candidate._read_source(self.root, "LICENSE")
+        self.assertEqual(data, (self.root / "LICENSE").read_bytes())
+
+    def test_descriptor_change_time_during_read_is_rejected(self):
+        original_fstat = os.fstat
+        calls = 0
+        def fstat(fd):
+            nonlocal calls
+            calls += 1
+            info = original_fstat(fd)
+            fields = {name: getattr(info, name) for name in (
+                "st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")}
+            fields["st_birthtime_ns"] = getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+            if calls > 1:
+                fields["st_ctime_ns"] += 1
+            return SimpleNamespace(**fields)
+        with patch.object(candidate.sys, "platform", "win32"), patch.object(candidate.os, "fstat", side_effect=fstat):
+            with self.assertRaises(candidate.CandidateError) as raised:
+                candidate._read_source(self.root, "LICENSE")
+        self.assertEqual(raised.exception.code, "SOURCE_CHANGED")
+
+    def test_same_size_mutation_with_restored_mtime_prevents_publish(self):
+        original_read = candidate._read_source
+        changed = False
+        def read(root, relative):
+            nonlocal changed
+            result = original_read(root, relative)
+            if relative == "LICENSE" and not changed:
+                changed = True
+                source = root / relative
+                before = source.stat()
+                source.write_bytes(b"X" * before.st_size)
+                os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+            return result
+        with patch.object(candidate, "_read_source", side_effect=read):
+            with self.assertRaises(candidate.CandidateError) as raised:
+                self.build()
+        self.assertEqual(raised.exception.code, "SOURCE_CHANGED")
         self.assertFalse(self.output.exists())
 
     def test_existing_destination_is_preserved(self):

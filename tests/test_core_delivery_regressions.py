@@ -44,7 +44,7 @@ class DeliveryRegressions(WorkflowStoreMixin, unittest.TestCase):
         })
         empty = {key: [] for key in ("reference_images", "reference_roles", "user_reference_images", "user_reference_roles")}
         server.write_media_receipt(source, {**empty, "edit_base": None})
-        receipt = json.loads(source.with_suffix(".json").read_text())
+        receipt = json.loads(source.with_suffix(".json").read_text(encoding="utf-8"))
         for key, value in {**empty, "edit_base": None}.items():
             self.assertIn(key, receipt)
             self.assertEqual(receipt[key], value)

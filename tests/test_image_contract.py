@@ -22,7 +22,7 @@ class ImageContractTests(unittest.TestCase):
 
     def test_known_rows_share_the_single_catalog(self):
         contract = self.contract()
-        data = json.loads((ROOT / "contracts/image-capabilities.v1.json").read_text())
+        data = json.loads((ROOT / "contracts/image-capabilities.v1.json").read_text(encoding="utf-8"))
         self.assertEqual(contract.CONTRACT_VERSION, "1.0")
         rows = contract.studio_model_rows()
         self.assertTrue(rows)

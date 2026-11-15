@@ -47,7 +47,8 @@ class StudioStoreProcessTests(unittest.TestCase):
                    LOCAL_IMAGE_GEN_STUDIO_FIXTURE="1", PYTHONDONTWRITEBYTECODE="1",
                    LOCAL_IMAGE_GEN_SKIP_UPDATE_CHECK="1")
         proc = subprocess.Popen(
-            [sys.executable, str(ROOT / "studio" / "server.py"), "--fixture", "--no-open",
+            [sys.executable, "-c", "import faulthandler,os,runpy,sys;faulthandler.dump_traceback_later(8);path=sys.argv.pop(1);sys.path.insert(0,os.path.dirname(path));runpy.run_path(path,run_name='__main__')",
+             str(ROOT / "studio" / "server.py"), "--fixture", "--no-open",
              "--port", "0", "--ready-file", str(ready)],
             cwd=self.base, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
@@ -63,7 +64,9 @@ class StudioStoreProcessTests(unittest.TestCase):
             if proc.poll() is not None:
                 self.fail("Studio exited before readiness: " + repr(proc.communicate()))
             time.sleep(0.025)
-        self.fail("Studio did not publish its readiness file")
+        proc.kill()
+        stdout, stderr = proc.communicate(timeout=5)
+        self.fail("Studio did not publish its readiness file: " + repr((stdout, stderr)))
 
     def assert_conflict(self, store):
         proc, ready = self.launch(store, "contender")
@@ -264,9 +267,9 @@ class StoreLeaseTests(unittest.TestCase):
     def test_release_preserves_inode_and_owner_metadata_and_allows_restart(self):
         with self.lease.studio_store_lease(self.root):
             inode = self.lock.stat().st_ino
-            metadata = json.loads(self.lock.read_text())
-            self.assertEqual(metadata["pid"], os.getpid())
-            self.assertEqual(metadata["outputs"], str(self.root.resolve()))
+        metadata = json.loads(self.lock.read_text(encoding="utf-8"))
+        self.assertEqual(metadata["pid"], os.getpid())
+        self.assertEqual(metadata["outputs"], str(self.root.resolve()))
         self.assertEqual(self.lock.stat().st_ino, inode)
         with self.lease.studio_store_lease(self.root):
             self.assertEqual(self.lock.stat().st_ino, inode)
@@ -275,12 +278,14 @@ class StoreLeaseTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(self.root.stat().st_mode), 0o700)
 
     def test_contender_does_not_truncate_owner_metadata(self):
+        before = (json.dumps({"pid": os.getpid(), "outputs": str(self.root.resolve())}) + "\n").encode("utf-8")
         with self.lease.studio_store_lease(self.root):
-            before = self.lock.read_bytes()
+            self.assertEqual(self.lock.stat().st_size, len(before))
             with self.assertRaisesRegex(self.lease.StoreLeaseError, "STORE_IN_USE"):
                 with self.lease.studio_store_lease(self.root):
                     self.fail("occupied lease was granted")
-            self.assertEqual(self.lock.read_bytes(), before)
+            self.assertEqual(self.lock.stat().st_size, len(before))
+        self.assertEqual(self.lock.read_bytes(), before)
 
     def test_exception_releases_lease(self):
         with self.assertRaisesRegex(RuntimeError, "inside lease"):
@@ -325,15 +330,20 @@ class StoreLeaseTests(unittest.TestCase):
 
         def replace_before_open(path, flags, mode):
             fd = original_open(path, flags, mode)
-            self.lock.unlink()
-            self.lock.write_text("replacement")
+            try:
+                self.lock.unlink()
+                self.lock.write_text("replacement")
+            except OSError:
+                os.close(fd)
+                raise
             return fd
 
         with patch.object(self.lease.os, "open", replace_before_open):
             with self.assertRaises(self.lease.StoreLeaseError):
                 with self.lease.studio_store_lease(self.root):
                     self.fail("replaced lock path was accepted")
-        self.assertEqual(self.lock.read_text(), "replacement")
+        # Windows refuses replacing an open file; POSIX replaces its directory entry.
+        self.assertEqual(self.lock.read_text(), "keep" if os.name == "nt" else "replacement")
 
     def test_windows_backend_locks_byte_zero_nonblocking_before_writing(self):
         self.lock.write_text("existing owner")

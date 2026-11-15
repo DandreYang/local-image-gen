@@ -194,7 +194,7 @@ class NativeRouteTests(unittest.TestCase):
         with patch.object(cli, "http_request", return_value=(200, response(), {})):
             result = self.run_native()
         cli.write_job_receipt(result)
-        receipt = json.loads(self.output.with_suffix(".json").read_text())
+        receipt = json.loads(self.output.with_suffix(".json").read_text(encoding="utf-8"))
         for source in (result, receipt):
             self.assertEqual(source["model_requested"], MODEL)
             self.assertEqual(source["model_selection"], "provider_default")

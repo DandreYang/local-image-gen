@@ -813,6 +813,13 @@ class ApiBaseTests(unittest.TestCase):
 
 
 class CliContractTests(unittest.TestCase):
+    def test_json_stdout_preserves_unicode_with_a_legacy_windows_codec(self) -> None:
+        output = io.BytesIO()
+        stream = io.TextIOWrapper(output, encoding="cp1252")
+        payload = {"model_display_name": "GPT Image 2.6（Codex 原生默认）", "prompt": "中文😀"}
+        image_gen.print_json(payload, stream=stream)
+        self.assertEqual(json.loads(output.getvalue().decode("ascii")), payload)
+
     def test_help(self) -> None:
         result = subprocess.run(
             [sys.executable, str(MODULE_PATH), "--help"],

@@ -295,7 +295,7 @@ class AdapterTests(unittest.TestCase):
         with patch.object(cli, "env_search_files", return_value=[]), patch.object(cli, "first_env", return_value="offline-key"), patch.object(cli, "resolve_api_base", return_value=(cli.GEMINI_API_BASE, "official")), patch.object(cli, "prepare_output", return_value=(self.output, None)), patch.object(cli, "http_request", return_value=(200, response(model=None), {})) as http, patch.object(cli, "build_identity", return_value={"version": "test"}):
             result = cli.run_job(args)
         self.assertTrue(http.call_args.args[0].endswith("/interactions"))
-        receipt = json.loads(Path(result["receipt"]).read_text())
+        receipt = json.loads(Path(result["receipt"]).read_text(encoding="utf-8"))
         self.assertEqual(receipt["provider"], "gemini")
         self.assertEqual(receipt["model_requested"], MODEL)
         self.assertIsNone(receipt["model_reported"])

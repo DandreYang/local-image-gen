@@ -64,6 +64,14 @@ def _fingerprint(info: os.stat_result) -> tuple:
             info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _path_fd_identity(info: os.stat_result) -> tuple:
+    # CPython Windows lstat reports creation time as ctime, while fstat can
+    # report ChangeTime (cpython#157671). Keep full same-API ctime snapshots.
+    if sys.platform == "win32":
+        return _fingerprint(info)[:-1] + (getattr(info, "st_birthtime_ns", info.st_ctime_ns),)
+    return _fingerprint(info)
+
+
 def _regular_stat(path: Path) -> os.stat_result:
     """Reject links anywhere in the source path before opening its content."""
     for parent in reversed(path.parents):
@@ -76,22 +84,24 @@ def _regular_stat(path: Path) -> os.stat_result:
     return info
 
 
-def _read_source(root: Path, relative: str) -> Tuple[bytes, tuple]:
+def _read_source(root: Path, relative: str) -> Tuple[bytes, Tuple[tuple, tuple]]:
     path = root / relative
     try:
         before = _regular_stat(path)
         if before.st_size > MAX_FILE_BYTES:
             raise CandidateError("Required candidate source exceeds the file budget")
-        descriptor = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        descriptor = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
+                             getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
         with os.fdopen(descriptor, "rb") as handle:
-            if _fingerprint(os.fstat(handle.fileno())) != _fingerprint(before):
+            opened = os.fstat(handle.fileno())
+            if _path_fd_identity(opened) != _path_fd_identity(before):
                 raise CandidateError("Candidate source changed before reading", code="SOURCE_CHANGED")
             data = handle.read(MAX_FILE_BYTES + 1)
             after = os.fstat(handle.fileno())
-        if (len(data) != before.st_size or _fingerprint(after) != _fingerprint(before) or
+        if (len(data) != before.st_size or _fingerprint(after) != _fingerprint(opened) or
                 _fingerprint(_regular_stat(path)) != _fingerprint(before)):
             raise CandidateError("Candidate source changed while reading", code="SOURCE_CHANGED")
-        return data, _fingerprint(before)
+        return data, (_fingerprint(before), _fingerprint(opened))
     except OSError as exc:
         raise CandidateError("Cannot read required candidate source: " + relative) from exc
 
@@ -208,10 +218,13 @@ def build_candidate(package_root: Path, output: Path) -> dict:
             handle.flush()
             os.fsync(handle.fileno())
         verified = verify_candidate(temporary)
-        for relative, fingerprint in snapshots.items():
+        for relative, snapshot in snapshots.items():
             try:
-                unchanged = _fingerprint(_regular_stat(root / relative)) == fingerprint
-            except OSError:
+                # Reopen through the same guarded reader: Windows path ctime
+                # alone cannot detect changes with a restored modification time.
+                data, current = _read_source(root, relative)
+                unchanged = current == snapshot and data == payload[relative]
+            except (OSError, CandidateError):
                 unchanged = False
             if not unchanged:
                 raise CandidateError("Candidate source changed after reading", code="SOURCE_CHANGED")

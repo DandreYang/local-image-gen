@@ -169,7 +169,8 @@ def utc_now_iso() -> str:
 
 
 def print_json(payload: Dict[str, Any], *, stream: Any = sys.stdout) -> None:
-    stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    # Machine JSON must remain lossless when stdout uses a legacy Windows codec.
+    stream.write(json.dumps(payload, ensure_ascii=True) + "\n")
     stream.flush()
 
 
@@ -2409,6 +2410,8 @@ def load_interactions_reference(source: str, max_bytes: int, *, route_label: str
             )
         else:
             path = Path(os.path.expandvars(os.path.expanduser(text)))
+            if not stat.S_ISREG(path.stat().st_mode):
+                raise ImageGenError(f"{route_label} reference must be a regular image file.")
             fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
