@@ -47,8 +47,7 @@ class StudioStoreProcessTests(unittest.TestCase):
                    LOCAL_IMAGE_GEN_STUDIO_FIXTURE="1", PYTHONDONTWRITEBYTECODE="1",
                    LOCAL_IMAGE_GEN_SKIP_UPDATE_CHECK="1")
         proc = subprocess.Popen(
-            [sys.executable, "-c", "import faulthandler,os,runpy,sys;faulthandler.dump_traceback_later(8);path=sys.argv.pop(1);sys.path.insert(0,os.path.dirname(path));runpy.run_path(path,run_name='__main__')",
-             str(ROOT / "studio" / "server.py"), "--fixture", "--no-open",
+            [sys.executable, str(ROOT / "studio" / "server.py"), "--fixture", "--no-open",
              "--port", "0", "--ready-file", str(ready)],
             cwd=self.base, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )

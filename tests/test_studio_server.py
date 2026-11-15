@@ -25,6 +25,17 @@ NATIVE_SELECTION_CONTEXT = {
 
 
 class StudioServerLaunchTests(unittest.TestCase):
+    def test_http_bind_does_not_depend_on_reverse_dns(self) -> None:
+        with patch("socket.getfqdn", side_effect=AssertionError("reverse DNS unavailable")) as reverse_dns:
+            http = studio_server.ThreadingHTTPServer(("127.0.0.1", 0), studio_server.Handler)
+            try:
+                self.assertEqual(http.server_name, "127.0.0.1")
+                self.assertGreater(http.server_port, 0)
+                self.assertEqual(http.server_address, (http.server_name, http.server_port))
+            finally:
+                http.server_close()
+        reverse_dns.assert_not_called()
+
     def test_explicit_studio_output_root_bypasses_workspace_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
             os.environ, {"LOCAL_IMAGE_GEN_STUDIO_OUTPUTS": tmp}

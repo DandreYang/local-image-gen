@@ -21,8 +21,9 @@ import webbrowser
 import weakref
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as BaseThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -34,6 +35,15 @@ from job import brief as build_brief, merge_revision_draft, provider_allowed_asp
 from snippets import add_snippet, color_sentence, delete_snippet, list_snippets as load_snippets
 from store_lease import StoreLeaseError, studio_store_lease
 import local_image_gen as cli
+
+
+class ThreadingHTTPServer(BaseThreadingHTTPServer):
+    """Bind Studio without making startup wait for a reverse DNS lookup."""
+
+    def server_bind(self) -> None:
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 WORKSPACE = Path(__file__).resolve().parents[1]
 CLI = WORKSPACE / "scripts" / "local_image_gen.py"

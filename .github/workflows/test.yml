@@ -98,22 +98,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - name: Diagnose synthetic Windows file metadata
-        if: runner.os == 'Windows'
-        shell: python
-        run: |
-          import json, os, tempfile, time
-          from pathlib import Path
-          fields = ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns", "st_birthtime_ns")
-          with tempfile.TemporaryDirectory() as directory:
-              source = Path(directory) / "synthetic-metadata.txt"
-              source.write_bytes(b"initial synthetic bytes")
-              time.sleep(0.05)
-              source.write_bytes(b"changed synthetic bytes")
-              with source.open("rb") as handle:
-                  by_path = source.lstat()
-                  by_fd = os.fstat(handle.fileno())
-                  print(json.dumps({"synthetic_only": True, "lstat": {key: getattr(by_path, key, None) for key in fields}, "fstat": {key: getattr(by_fd, key, None) for key in fields}}))
       - name: Full Python suite
         shell: python
         run: |
