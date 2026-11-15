@@ -14,15 +14,43 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import local_image_gen as cli  # noqa: E402
+from image_contract import provider_capability  # noqa: E402
 from templates import (  # noqa: E402
     TEMPLATES,
     default_styles,
     infer_aspect_from_prompt,
     pick_template,
     split_count,
+    subject_constraints,
 )
 
 OFFICIAL_GROK = "https://api.x.ai/v1"
+MAX_BATCH_JOBS = 24
+REFERENCE_ROLES = {"auto", "identity", "style", "layout", "product"}
+_NO_PEOPLE = re.compile(r"(?:不要|不需要|不画|不含|没有|不出现|禁止)(?:出现|添加|加入|画出|任何|\s)*(?:人物|人像|人脸|人(?![机工生造]))|无(?:人物|人像|人脸)|无人(?!机|驾驶)|no\s+(?:people|persons?|humans?)|without\s+(?:people|persons?|humans?)", re.I)
+_PORTRAIT = re.compile(r"肖像|人像|形象照|写真|她的?(?:脸|人脸)|他的?(?:脸|人脸)|保留.{0,6}(?:人脸|面容)|portrait|same\s+(?:face|person)", re.I)
+_PAGE_REQUEST = re.compile(r"(?:\d+|[一二两三四五六七八九十])\s*页|多页|分页|PDF", re.I)
+
+
+def candidate_count_from_prompt(prompt: str) -> Optional[int]:
+    match = re.search(r"(-?\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]+)\s*(?:个|张|幅)?\s*(?:候选|备选)", prompt or "")
+    if not match:
+        return None
+    value = match.group(1)
+    if re.fullmatch(r"-?\d+", value):
+        return int(value)
+    digits = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+    units = {"十": 10, "百": 100, "千": 1000, "万": 10000}
+    total, digit = 0, 0
+    for character in value:
+        if character in digits:
+            digit = digits[character]
+        elif character in units:
+            total += (digit or 1) * units[character]
+            digit = 0
+        else:
+            return 0  # An explicit invalid count must not turn into default samples.
+    return total + digit
 
 
 def _research_token() -> Optional[Dict[str, str]]:
@@ -180,18 +208,13 @@ def merge_revision_draft(draft: str, message: str) -> Tuple[str, List[str]]:
     return f"{base}\n{REVISION_HEADER}\n{block}", reqs
 
 
-GPT_IMAGE_ASPECTS = {
-    # Official OpenAI Images canvases.
-    "openai": ("1:1", "3:2", "2:3"),
-    # Unofficial Codex backend: real runs (2026-08-26, 2026-08-30) returned 1254x1254
-    # regardless of the requested canvas, so only 1:1 is a promise Studio can keep.
-    "codex": ("1:1",),
-}
+# Compatibility alias; values come from the same catalog as CLI and /api/models.
+GPT_IMAGE_ASPECTS = {provider: tuple(provider_capability(provider).get("aspects") or ()) for provider in ("openai", "codex")}
 
 
 def provider_allowed_aspects(provider: str) -> Tuple[str, ...]:
     """Aspects a Studio provider really draws; everything else falls back to the CLI list."""
-    return GPT_IMAGE_ASPECTS.get(str(provider or ""), tuple(cli.SUPPORTED_ASPECTS))
+    return tuple(provider_capability(str(provider or "")).get("aspects") or cli.SUPPORTED_ASPECTS)
 
 
 def aspect_warning(provider: str, aspect: str) -> Optional[str]:
@@ -234,6 +257,8 @@ def is_series_request(
     images: Optional[List[str]] = None,
 ) -> bool:
     text = prompt or ""
+    if candidate_count_from_prompt(text) is not None or _PAGE_REQUEST.search(text):
+        return False
     explicit = any(token in text for token in ("套图", "组图", "三视图", "四视图", "正侧背"))
     if images and not explicit:
         return False
@@ -270,6 +295,39 @@ def parse_beats(prompt: str, template_id: str = "") -> List[str]:
     return list(presets[:count])
 
 
+REFERENCE_ROLE_NOTES = {
+    "identity": "只参考人物身份，保持同一张脸和气质。",
+    "style": "只参考视觉风格、色彩和质感，不要求参考人物入画。",
+    "layout": "只参考构图和版式，不要求参考人物入画。",
+    "product": "参考产品外形与细节，不要求参考人物入画。",
+    "auto": "按画面描述使用参考，不自动将参考人物带入画面。",
+}
+_NO_PERSON_REFERENCE = "无人物要求优先，不将参考人物带入画面。"
+_PORTRAIT_REFERENCE = "肖像要求：保持参考人物同一张脸和气质。"
+
+
+def reference_notes(user: str, roles: List[str]) -> List[str]:
+    no_people = bool(_NO_PEOPLE.search(user))
+    portrait = not no_people and ("identity" in roles or bool(_PORTRAIT.search(user)))
+    notes = []
+    for index, role in enumerate(roles, 1):
+        description = REFERENCE_ROLE_NOTES.get(role, REFERENCE_ROLE_NOTES["auto"])
+        if role == "identity" and no_people:
+            description = _NO_PERSON_REFERENCE
+        elif role == "auto" and portrait:
+            description = _PORTRAIT_REFERENCE
+        notes.append(f"参考图 {index}：{description}")
+    return notes
+
+
+def strip_reference_notes(draft: str) -> str:
+    # Only remove exact compiler-owned sentences; user edits after them survive.
+    notes = [*REFERENCE_ROLE_NOTES.values(), _NO_PERSON_REFERENCE, _PORTRAIT_REFERENCE,
+             "只参考人物身份；如描述要求无人物，则不将人物带入画面。"]
+    pattern = r"参考图 \d+：(?:" + "|".join(re.escape(note) for note in notes) + ")"
+    return re.sub(pattern, "", draft).strip()
+
+
 def build_job_prompt(
     user: str,
     template_id: str,
@@ -277,6 +335,7 @@ def build_job_prompt(
     facts: List[Dict[str, str]],
     *,
     images: Optional[List[str]] = None,
+    reference_roles: Optional[List[str]] = None,
     beat: str = "",
     series_index: int = 0,
     series_total: int = 0,
@@ -286,27 +345,31 @@ def build_job_prompt(
     # `facts` stays in the signature for callers, but the draft never echoes the
     # user's own lines back as "事实：" — the draft is exactly what gets sent.
     del facts
-    parts = [
-        user.strip(),
-        f"风格：{style}。" if style and style != "主风格" else "",
-        str(template.get("ban") or ""),
-    ]
+    no_people = bool(_NO_PEOPLE.search(user))
+    roles = reference_roles or ["auto"] * len(images or [])
+    identity = not no_people and ("identity" in roles or bool(_PORTRAIT.search(user)))
+    parts = [user.strip(), f"风格：{style}。" if style and style != "主风格" else "", subject_constraints(template_id, identity=identity)]
     if beat and series_total:
         parts.append(
             f"这一张是套图第 {series_index}/{series_total}，只画「{beat}」。"
-            "锁住同一张脸、发型和身份，不要换人。不要拼图、不要四宫格。"
-            "其它张会单独出，这一张只要这一个机位。"
+            + ("锁住同一张脸、发型和身份，不要换人。" if identity else "保持主体、配色与视觉风格一致。")
+            + "不要拼图、不要四宫格。其它张会单独出，这一张只要这一个机位。"
         )
-        if series_index == 1 and not images:
+        if series_index == 1 and not images and identity:
             parts.append("这一张为后面的套图定身份。")
         if series_index > 1:
-            parts.append("必须锁住上一张的脸和服装主色，只换机位或场景。")
+            parts.append("必须锁住上一张的脸和服装主色，只换机位或场景。" if identity else "沿用上一张的主体和视觉风格，只换构图或场景。")
     if headlines.get("headline"):
         parts.append(f'Text (verbatim) 主标题大字："{headlines["headline"]}"')
     if headlines.get("subhead"):
         parts.append(f'Text (verbatim) 副标题小字："{headlines["subhead"]}"')
-    if images:
-        parts.append("参考图是封面人物。必须入画，锁住同一张脸和气质，不要换成无人场景或静物。")
+    if images or (series_index > 1 and series_total):
+        # The previous result will be reference 1 at execution. Show the same
+        # numbering now, before the user confirms the exact sent draft.
+        sent_roles = (["auto"] if series_index > 1 and series_total else []) + roles
+        parts.extend(reference_notes(user, sent_roles))
+    if no_people:
+        parts.append("无人物：不得添加人物、人像或人脸，此要求优先于参考图。")
     return " ".join(part for part in parts if part)
 
 
@@ -320,10 +383,20 @@ def brief(
     resolution: str = "2k",
     model: str = "",
     images: Optional[List[str]] = None,
+    reference_roles: Optional[List[str]] = None,
+    candidate_count: Optional[int] = None,
 ) -> Dict[str, Any]:
     text = (prompt or "").strip()
     if not text:
         return {"success": False, "error": "请先写一句要画什么。"}
+    if _PAGE_REQUEST.search(text):
+        return {"success": False, "code": "PAGE_MODE_DEFERRED", "error": "本轮暂不支持多页/PDF；请将各页内容分开创建，逐稿确认。", "jobs": []}
+    roles = list(reference_roles) if isinstance(reference_roles, list) else ["auto"] * len(images or [])
+    if (reference_roles is not None and not isinstance(reference_roles, list)) or len(roles) != len(images or []) or any(not isinstance(role, str) or role not in REFERENCE_ROLES for role in roles):
+        return {"success": False, "error": "参考角色须与图片同序，且为 auto/identity/style/layout/product。"}
+    requested_count = candidate_count if candidate_count is not None else candidate_count_from_prompt(text)
+    if requested_count is not None and (isinstance(requested_count, bool) or not isinstance(requested_count, int) or not 1 <= requested_count <= MAX_BATCH_JOBS):
+        return {"success": False, "error": f"候选数须为 1–{MAX_BATCH_JOBS} 的整数。"}
     chosen = pick_template(text, template_id)
     template = TEMPLATES[chosen]
     prompt_aspect = infer_aspect_from_prompt(text)
@@ -346,13 +419,13 @@ def brief(
         warnings.append("二维码请后贴真码。模型画出来的码不能扫。")
     if chosen == "reel":
         warnings.append("只出静帧，不会生成视频。")
-    series = is_series_request(text, chosen, images=images)
+    series = requested_count is None and is_series_request(text, chosen, images=images)
     jobs: List[Dict[str, Any]] = []
     if series:
         beats = parse_beats(text, chosen)
         mode = "series"
         warnings.append(
-            f"套图 {len(beats)} 张，串行锁脸：第一张定身份，后面带上一张当参考。不会拼成一张。"
+            f"套图 {len(beats)} 张，串行保持主体与风格一致，后面带上一张当参考。不会拼成一张。"
         )
         for index, beat in enumerate(beats, start=1):
             job_prompt = build_job_prompt(
@@ -361,6 +434,7 @@ def brief(
                 beat,
                 facts,
                 images=images,
+                reference_roles=roles,
                 beat=beat,
                 series_index=index,
                 series_total=len(beats),
@@ -381,11 +455,12 @@ def brief(
                     "quality": quality,
                     "resolution": resolution,
                     "images": list(images or []),
+                    "reference_roles": list(roles),
                     "chain_prev": index > 1,
                 }
             )
     else:
-        count = split_count(text)
+        count = 1 if requested_count is not None else split_count(text)
         if count > 1:
             styles = default_styles(count)
             mode = "variants"
@@ -393,7 +468,7 @@ def brief(
                 f"已拆成 {count} 张独立单图，每种风格一次，最多两路同时出。不会做拼图。"
             )
             for index, style in enumerate(styles, start=1):
-                job_prompt = build_job_prompt(text, chosen, style, facts, images=images)
+                job_prompt = build_job_prompt(text, chosen, style, facts, images=images, reference_roles=roles)
                 jobs.append(
                     {
                         "id": str(index),
@@ -409,12 +484,13 @@ def brief(
                         "quality": quality,
                         "resolution": resolution,
                         "images": list(images or []),
+                        "reference_roles": list(roles),
                     }
                 )
         else:
             mode = "candidates"
-            suggested = 1 if (chosen == "edit" or images) else 2
-            job_prompt = build_job_prompt(text, chosen, "", facts, images=images)
+            suggested = requested_count if requested_count is not None else (1 if (chosen == "edit" or images) else 2)
+            job_prompt = build_job_prompt(text, chosen, "", facts, images=images, reference_roles=roles)
             for index in range(1, suggested + 1):
                 jobs.append(
                     {
@@ -431,6 +507,7 @@ def brief(
                         "quality": quality,
                         "resolution": resolution,
                         "images": list(images or []),
+                        "reference_roles": list(roles),
                     }
                 )
     return {
@@ -442,6 +519,9 @@ def brief(
         "aspect_source": aspect_source,
         "preflight": "local",
         "suggested_candidates": len(jobs),
+        "candidate_count": len(jobs) if mode == "candidates" else None,
+        "images": list(images or []),
+        "reference_roles": list(roles),
         "searched": False,
         "search_error": None,
         "facts": facts,

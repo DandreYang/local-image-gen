@@ -47,6 +47,8 @@ test("the fixture creation journey stays accessible through export", async ({ pa
   await page.getByRole("button", { name: "导出" }).click();
   await expect(page.getByRole("heading", { name: "定稿导出" })).toBeVisible();
   await page.getByRole("button", { name: "小红书 3:4" }).click();
+  await page.getByRole("combobox", { name: /适配方式/ }).click();
+  await page.getByRole("option", { name: "铺满 · 裁切" }).click();
   const focus = page.getByRole("radiogroup", { name: "裁切焦点" });
   await expect(focus.getByRole("radio")).toHaveCount(9);
   await focus.getByRole("radio", { name: "上", exact: true }).click();

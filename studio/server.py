@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 import webbrowser
+import weakref
 import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,9 +26,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
+import hashlib
+import inspect
+
 from director import look_at_image
-from job import brief as build_brief, merge_revision_draft, provider_allowed_aspects
+from job import brief as build_brief, merge_revision_draft, provider_allowed_aspects, reference_notes, strip_reference_notes, split_revision_draft, REVISION_HEADER
 from snippets import add_snippet, color_sentence, delete_snippet, list_snippets as load_snippets
+from store_lease import StoreLeaseError, studio_store_lease
 import local_image_gen as cli
 
 WORKSPACE = Path(__file__).resolve().parents[1]
@@ -135,6 +140,37 @@ BATCH_DIR = _BATCH_DIR
 _BATCHES: Dict[str, Dict[str, Any]] = {}
 _BATCH_LOCK = threading.Lock()
 _BATCHES_LOADED = False
+_BATCH_LOAD_LOCK = threading.Lock()
+_BATCH_WORKERS_LOCK = threading.Lock()
+_BATCH_WORKERS = weakref.WeakKeyDictionary()
+_REQUEST_INDEX: Dict[str, Dict[str, Any]] = {}
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+_ACTIVE_BATCH_STATUSES = frozenset({"queued", "running"})
+_DONE_JOB_STATUSES = frozenset({"done"})
+_UNFINISHED_JOB_STATUSES = frozenset({"failed", "queued", "skipped", "interrupted"})
+_SAFE_RETRY_JOB_STATUSES = frozenset({"failed", "queued", "skipped"})
+_artifact_ops_module: Any = None
+
+
+class StudioConflictError(Exception):
+    """HTTP 409 business conflict (idempotency / uncertain retry)."""
+
+    def __init__(self, message: str, *, code: str = "CONFLICT", existing_batch: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.status = 409
+        self.http_status = 409
+        self.code = code
+        self.existing_batch = existing_batch
+
+
+class StudioServiceError(Exception):
+    """HTTP 5xx with an explicit machine code."""
+
+    def __init__(self, message: str, *, status: int = 503, code: str = "SERVICE_ERROR") -> None:
+        super().__init__(message)
+        self.status = status
+        self.http_status = status
+        self.code = code
 
 
 _STATIC_LOOPBACK_NAMES = {"127.0.0.1", "::1", "localhost", "0.0.0.0", "::"}
@@ -294,8 +330,23 @@ def parse_cli_json(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _load_image_contract() -> Any:
+    """Lazy import Grok's image_contract; absence must not break Studio."""
+    try:
+        if str(WORKSPACE / "scripts") not in sys.path:
+            sys.path.insert(0, str(WORKSPACE / "scripts"))
+        import image_contract  # type: ignore
+
+        return image_contract
+    except Exception:
+        return None
+
+
 def studio_doctor_payload(*, skip_update_check: bool = True) -> Dict[str, Any]:
-    payload = run_cli(["doctor"], timeout=25, skip_update_check=skip_update_check)
+    # Fixture startup must not inspect accounts or contact the update service.
+    payload = {"success": True, "fixture": True, "providers": []} if studio_fixture_enabled() else run_cli(
+        ["doctor"], timeout=25, skip_update_check=skip_update_check
+    )
     providers = payload.get("providers")
     if isinstance(providers, list):
         payload["providers"] = annotate_studio_providers(providers)
@@ -304,11 +355,19 @@ def studio_doctor_payload(*, skip_update_check: bool = True) -> Dict[str, Any]:
         "bind_host": BIND_HOST,
         "outputs_root": str(OUTPUTS),
     }
+    contract = _load_image_contract()
+    if contract is not None and hasattr(contract, "build_identity"):
+        try:
+            payload["identity"] = contract.build_identity(
+                WORKSPACE, str(getattr(cli, "__version__", "") or "")
+            )
+        except Exception:
+            pass
     return payload
 
 
 STUDIO_UNSAFE_AGENT_PROVIDERS = {"agy", "antigravity", "cursor"}
-STUDIO_SAFE_PROVIDER_ORDER = ("grok", "codex", "gemini", "xai", "openai")
+STUDIO_SAFE_PROVIDER_ORDER = cli.AUTO_PROVIDER_ORDER
 
 # Aspects a provider can actually draw live in one place (studio/job.py) so the
 # brief, the confirm gate and the model catalog can never disagree.
@@ -329,9 +388,10 @@ def annotate_studio_providers(providers: List[Dict[str, Any]]) -> List[Dict[str,
         enabled = studio_provider_allowed(row.get("provider"))
         row["studio_enabled"] = enabled
         if not enabled:
-            row["studio_disabled_reason"] = "该通路当前依赖全权限编程代理，尚未达到 Studio 权限隔离要求"
+            row["studio_disabled_reason"] = "该通路当前依赖通用编程代理，尚未达到 Studio 仅生图权限隔离要求"
         rows.append(row)
-    return rows
+    priority = {name: index for index, name in enumerate(STUDIO_SAFE_PROVIDER_ORDER)}
+    return sorted(rows, key=lambda row: priority.get(str(row.get("provider")), len(priority)))
 
 
 def studio_provider_available(row: Dict[str, Any]) -> bool:
@@ -392,40 +452,54 @@ def studio_brief_provider(requested: Any, providers: List[Dict[str, Any]], model
 
 
 def current_studio_providers() -> List[Dict[str, Any]]:
+    if studio_fixture_enabled():
+        return []
     loaded = cli.env_search_files(None)
     return annotate_studio_providers(cli.list_provider_status(loaded))
 
 
 def studio_models_payload() -> Dict[str, Any]:
     """Expose only models reachable through non-agent Studio providers."""
-    rows: List[Dict[str, Any]] = []
-    for model, meta in cli.MODEL_CATALOG.items():
-        if model == "gpt-image-1":
-            # Studio only offers gpt-image-2. The CLI catalog still lists gpt-image-1
-            # for `--list-models`; it must not reappear as an OpenAI leftover option.
-            continue
-        base = {
-            "model": model,
-            "aliases": list(meta.get("aliases") or ()),
-            "resolutions": list(meta.get("resolutions") or ()),
-            "qualities": list(meta.get("qualities") or ()),
-        }
-        catalog_provider = str(meta.get("provider") or "")
+    contract = _load_image_contract()
+    if contract is not None and hasattr(contract, "studio_model_rows"):
+        try:
+            raw_rows = contract.studio_model_rows()
+            rows: List[Dict[str, Any]] = []
+            for raw in raw_rows or []:
+                if not isinstance(raw, dict):
+                    continue
+                provider = str(raw.get("provider") or "")
+                if not studio_provider_allowed(provider):
+                    continue
+                if raw.get("studio_allowed") is False:
+                    continue
+                rows.append(dict(raw))
+            if rows:
+                priority = {name: index for index, name in enumerate(STUDIO_SAFE_PROVIDER_ORDER)}
+                rows.sort(key=lambda row: (
+                    priority.get(str(row.get("provider")), len(priority)),
+                    row.get("model") != cli.DEFAULT_MODEL_FOR_PROVIDER.get(str(row.get("provider"))),
+                ))
+                return {"success": True, "models": rows}
+        except Exception:
+            pass
+    return {"success": False, "models": [], "error": "模型能力目录不可用；请检查安装后重启 Studio"}
 
-        def row_for(provider: str) -> Dict[str, Any]:
-            return {**base, "provider": provider, "aspects": list(provider_aspects(provider))}
 
-        if catalog_provider == "antigravity":
-            rows.append(row_for("gemini"))
-        elif catalog_provider == "grok":
-            rows.append(row_for("grok"))
-            rows.append(row_for("xai"))
-        elif catalog_provider == "codex":
-            rows.append(row_for("codex"))
-            rows.append(row_for("openai"))
-        elif studio_provider_allowed(catalog_provider):
-            rows.append(row_for(catalog_provider))
-    return {"success": True, "models": rows}
+STUDIO_MODEL_SELECTION_FIELDS = (
+    "model_display_name", "model_selection", "model_wire", "image_family",
+    "image_family_evidence", "model_transport",
+)
+
+
+def studio_model_selection_context(provider: Any, model: Any) -> Dict[str, Any]:
+    """Describe the current selection, independently of actual model evidence."""
+    contract = _load_image_contract()
+    capability = contract.provider_capability(str(provider or ""), str(model or "")) if contract is not None else {}
+    return {
+        key: capability.get("display_name" if key == "model_display_name" else key)
+        for key in STUDIO_MODEL_SELECTION_FIELDS
+    }
 
 
 def normalize_studio_generation_settings(
@@ -541,6 +615,11 @@ def run_cli(args: List[str], timeout: int = 300, *, skip_update_check: bool = Tr
             "success": False,
             "error": _cli_timeout_message(args, timeout),
             "exit_code": None,
+            "uncertain": True,
+            "retry_safe": False,
+            "calls": None,
+            "attempts": None,
+            "code": "CALL_OUTCOME_UNKNOWN",
         }
     payload = parse_cli_json(proc.stdout) or parse_cli_json(proc.stderr)
     if payload is None:
@@ -731,6 +810,16 @@ def read_sidecar(path: Path) -> Dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
+_CLEARABLE_RECEIPT_FIELDS = frozenset({
+    "reference_images", "reference_roles", "user_reference_images", "user_reference_roles",
+    "edit_base", "model_reported",
+}) | frozenset(STUDIO_MODEL_SELECTION_FIELDS)
+
+
+def receipt_field_is_update(key: str, value: Any) -> bool:
+    return _nonzero(value) or (key in _CLEARABLE_RECEIPT_FIELDS and value in (None, []))
+
+
 def merge_sidecar(path: Path, fields: Dict[str, Any]) -> Path:
     sidecar = path.with_suffix(".json")
     with sidecar_lock_for(sidecar), file_lock(sidecar):
@@ -742,7 +831,7 @@ def merge_sidecar(path: Path, fields: Dict[str, Any]) -> Path:
         prompt.update({key: value for key, value in incoming_prompt.items() if _nonzero(value)})
         merged = dict(existing)
         for key, value in fields.items():
-            if key == "prompt" or not _nonzero(value):
+            if key == "prompt" or not receipt_field_is_update(key, value):
                 continue
             merged[key] = value
         if prompt:
@@ -766,6 +855,8 @@ def write_media_receipt(path: Path, payload: Dict[str, Any]) -> None:
             "auth": payload.get("auth"),
             "model": payload.get("model"),
             "model_requested": payload.get("model_requested"),
+            "model_evidence": payload.get("model_evidence"),
+            "model_semantics": payload.get("model_semantics"),
             "aspect_ratio": payload.get("aspect_ratio"),
             "aspect_requested": payload.get("aspect_requested"),
             "quality": payload.get("quality"),
@@ -794,6 +885,13 @@ def write_media_receipt(path: Path, payload: Dict[str, Any]) -> None:
             "template": payload.get("template"),
             "starred": payload.get("starred"),
             "project_id": payload.get("project_id"),
+            "artifact_kind": payload.get("artifact_kind"),
+            "model_calls": payload.get("model_calls"),
+            "processing": payload.get("processing"),
+            "derived_from": payload.get("derived_from"),
+            # Missing fields are legacy partial updates; explicit []/None clear
+            # references, selection context or model evidence and must persist.
+            **{key: payload[key] for key in _CLEARABLE_RECEIPT_FIELDS if key in payload},
         },
     )
 
@@ -821,6 +919,28 @@ def recover_aspect(result: Dict[str, Any], aspect: str) -> Dict[str, Any]:
 def stamp_job_meta(result: Dict[str, Any], job: Dict[str, Any], used: str) -> Dict[str, Any]:
     result = dict(result)
     result["sent_prompt"] = used
+    refs = []
+    for raw in job.get("images") or []:
+        value = str(raw)
+        if Path(value).is_absolute():
+            try:
+                value = Path(value).resolve().relative_to(OUTPUTS.resolve()).as_posix()
+            except ValueError:
+                value = Path(value).name
+        refs.append(value)
+    result["reference_images"] = refs
+    roles = list(job.get("reference_roles") or [])
+    result["reference_roles"] = [roles[i] if i < len(roles) else "auto" for i in range(len(refs))]
+    parent = str(job.get("parent") or "")
+    if Path(parent).is_absolute():
+        try:
+            parent = Path(parent).resolve().relative_to(OUTPUTS.resolve()).as_posix()
+        except ValueError:
+            parent = ""
+    edit_base = parent if job.get("profile") == "edit" and parent in refs else None
+    result["edit_base"] = edit_base
+    result["user_reference_images"] = [ref for ref in refs if ref != edit_base]
+    result["user_reference_roles"] = [result["reference_roles"][i] for i, ref in enumerate(refs) if ref != edit_base]
     if job.get("style"):
         result["style"] = job.get("style")
     job_provider = str(job.get("provider") or "").strip()
@@ -828,6 +948,10 @@ def stamp_job_meta(result: Dict[str, Any], job: Dict[str, Any], used: str) -> Di
         result["provider_requested"] = job_provider
     if job.get("model"):
         result["model_requested"] = job.get("model")
+    result.update(studio_model_selection_context(
+        job_provider if job_provider and job_provider != "auto" else result.get("provider"),
+        job.get("model") or result.get("model_requested") or result.get("model"),
+    ))
     if job.get("quality"):
         result["quality_requested"] = job.get("quality")
     if job.get("resolution"):
@@ -868,6 +992,7 @@ def persist_result_receipts(result: Dict[str, Any]) -> None:
                 "auth": result.get("auth"),
                 "model": result.get("model"),
                 "model_requested": result.get("model_requested"),
+                **{key: result[key] for key in STUDIO_MODEL_SELECTION_FIELDS if key in result},
                 "quality": result.get("quality"),
                 "quality_requested": result.get("quality_requested"),
                 "resolution": result.get("resolution"),
@@ -999,7 +1124,7 @@ def load_receipt(path: Path) -> Optional[Dict[str, Any]]:
     for key, value in own.items():
         if key == "prompt":
             continue
-        if _nonzero(value):
+        if receipt_field_is_update(key, value):
             merged[key] = value
     prompt = dict(parent_prompt)
     prompt.update({key: value for key, value in own_prompt.items() if _nonzero(value)})
@@ -1073,6 +1198,16 @@ def media_item(path: Path) -> Dict[str, Any]:
         "provider_requested": (receipt or {}).get("provider_requested"),
         "model": (receipt or {}).get("model"),
         "model_requested": (receipt or {}).get("model_requested"),
+        **{key: (receipt or {}).get(key) for key in STUDIO_MODEL_SELECTION_FIELDS},
+        # Never invent an actual model from the legacy requested field.
+        "model_reported": (receipt or {}).get("model_reported"),
+        "model_evidence": (receipt or {}).get("model_evidence") or "unknown",
+        "model_semantics": (receipt or {}).get("model_semantics")
+        or (
+            "requested_legacy"
+            if (receipt or {}).get("model") and (receipt or {}).get("model_reported") in (None, "")
+            else None
+        ),
         "aspect_ratio": aspect,
         "aspect_requested": (receipt or {}).get("aspect_requested"),
         "quality": (receipt or {}).get("quality"),
@@ -1102,6 +1237,7 @@ def media_item(path: Path) -> Dict[str, Any]:
         "template": (receipt or {}).get("template"),
         "starred": (receipt or {}).get("starred"),
         "project_id": (receipt or {}).get("project_id"),
+        **{key: (receipt or {}).get(key) for key in ("reference_images", "reference_roles", "user_reference_images", "user_reference_roles", "edit_base", "artifact_kind", "model_calls", "processing", "derived_from")},
     }
 
 
@@ -1137,7 +1273,7 @@ def invalidate_library_cache() -> None:
 def list_library_cached() -> List[Dict[str, Any]]:
     try:
         payload = json.loads(INDEX_PATH.read_text(encoding="utf-8"))
-        items = payload.get("items") if isinstance(payload, dict) else None
+        items = payload.get("items") if isinstance(payload, dict) and payload.get("schema") == 2 else None
         if isinstance(items, list) and items:
             if all((OUTPUTS / str(item.get("id") or "")).is_file() for item in items):
                 return items
@@ -1145,7 +1281,7 @@ def list_library_cached() -> List[Dict[str, Any]]:
         pass
     items = list_library()
     try:
-        atomic_write_text(INDEX_PATH, json.dumps({"items": items}, ensure_ascii=False, indent=2) + "\n")
+        atomic_write_text(INDEX_PATH, json.dumps({"schema": 2, "items": items}, ensure_ascii=False, indent=2) + "\n")
     except OSError:
         pass
     return items
@@ -1505,20 +1641,32 @@ def optimize_draft(job: Dict[str, Any]) -> Dict[str, Any]:
         args.extend(["--prompt-profile", str(job["profile"])])
     if job.get("model"):
         args.extend(["--model", str(job["model"])])
+    if job.get("allow_fallback"):
+        args.append("--allow-fallback")
     return run_cli(args, timeout=90)
 
 
 def run_optimize_draft(body: Dict[str, Any]) -> Dict[str, Any]:
-    """Explicit, user-triggered rewrite of the confirmation-card draft (one text call)."""
+    """Explicit, user-triggered rewrite of the confirmation-card draft.
+
+    Cross-provider fallback is off unless body.allow_fallback is true. Call count
+    reflects actual text-model attempts, never a hard-coded "once" while retrying.
+    """
     prompt = str(body.get("prompt") or "").strip()
     if not prompt:
         raise ValueError("draft required")
+    allow_fallback = body.get("allow_fallback", False)
+    if type(allow_fallback) is not bool:
+        raise ValueError("allow_fallback must be a boolean")
     if studio_fixture_enabled():
         return {
             "success": True,
             "draft": prompt,
             "backend": {"provider": "fixture", "model": None},
             "calls": 0,
+            "attempts": 0,
+            "attempted_backends": [],
+            "allow_fallback": allow_fallback,
             "family": "fixture",
         }
     job = {
@@ -1527,18 +1675,35 @@ def run_optimize_draft(body: Dict[str, Any]) -> Dict[str, Any]:
         "model": str(body.get("model") or ""),
         "aspect": str(body.get("aspect") or ""),
         "profile": str(body.get("profile") or ""),
+        "allow_fallback": allow_fallback,
     }
     compiled = optimize_draft(job)
-    if compiled.get("success") is False:
-        return {"success": False, "error": str(compiled.get("error") or "改写失败")}
     meta = compiled.get("prompt") if isinstance(compiled.get("prompt"), dict) else {}
     optimize = meta.get("optimize") if isinstance(meta.get("optimize"), dict) else {}
+    calls = optimize.get("calls", compiled.get("calls"))
+    attempts = optimize.get("attempts", compiled.get("attempts", calls))
+    attempted = optimize.get("attempted_backends") or compiled.get("attempted_backends") or []
+    if compiled.get("success") is False:
+        return {
+            "success": False,
+            "error": str(compiled.get("error") or "改写失败"),
+            "calls": calls,
+            "attempts": attempts,
+            "attempted_backends": attempted,
+            "allow_fallback": allow_fallback,
+        }
     used = str(meta.get("used") or "").strip() or prompt
+    provider = optimize.get("text_provider") or job.get("provider")
+    if provider and not attempted:
+        attempted = [str(provider)]
     return {
         "success": True,
         "draft": used,
         "backend": {"provider": optimize.get("text_provider"), "model": optimize.get("text_model")},
-        "calls": 1,
+        "calls": calls,
+        "attempts": attempts,
+        "attempted_backends": attempted,
+        "allow_fallback": allow_fallback,
         "family": optimize.get("family"),
     }
 
@@ -1714,6 +1879,85 @@ def valid_batch_id(batch_id: Any) -> bool:
     return bool(re.fullmatch(r"[0-9a-f]{12}", str(batch_id or "").strip().lower()))
 
 
+def valid_request_id(request_id: Any) -> bool:
+    return bool(_REQUEST_ID_RE.fullmatch(str(request_id or "").strip()))
+
+
+def parse_request_id(raw: Any, *, required: bool = False) -> Optional[str]:
+    if raw is not None and not isinstance(raw, str):
+        raise ValueError("request_id must be a string")
+    text = str(raw or "").strip()
+    if not text:
+        if required:
+            raise ValueError("request_id is required")
+        return None
+    if not valid_request_id(text):
+        raise ValueError("request_id must be 8–128 chars: letters, digits, . _ : -")
+    return text
+
+
+def jobs_fingerprint(jobs: List[Dict[str, Any]], *, mode: str = "", context: Optional[Dict[str, Any]] = None) -> str:
+    """Stable digest of the compiled confirmation payload for idempotency."""
+    slim = []
+    for item in jobs:
+        if not isinstance(item, dict):
+            continue
+        slim.append(
+            {
+                "id": item.get("id"),
+                "draft": item.get("draft") or item.get("prompt"),
+                "prompt": item.get("prompt"),
+                "provider": item.get("provider"),
+                "model": item.get("model"),
+                "aspect": item.get("aspect"),
+                "quality": item.get("quality"),
+                "resolution": item.get("resolution"),
+                "images": list(item.get("images") or []),
+                "reference_roles": list(item.get("reference_roles") or []),
+                "chain_prev": bool(item.get("chain_prev")),
+                "style": item.get("style"),
+                "beat": item.get("beat"),
+                **{key: item.get(key) for key in ("profile", "template", "parent", "session_id", "requirements", "base_draft")},
+            }
+        )
+    blob = json.dumps({"mode": mode, "jobs": slim, "context": context or {}}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def index_request_id(request_id: str, batch_id: str, fingerprint: str) -> None:
+    _REQUEST_INDEX[request_id] = {"batch_id": batch_id, "fingerprint": fingerprint}
+
+
+def _mark_interrupted_record(rec: Dict[str, Any]) -> bool:
+    """Restart recovery: running batch/jobs become interrupted/unknown, never auto-retried."""
+    changed = False
+    if rec.get("status") in {"running", "queued"}:
+        rec["status"] = "interrupted"
+        changed = True
+    uncertain = False
+    for job in rec.get("jobs") or []:
+        if not isinstance(job, dict):
+            continue
+        status = str(job.get("status") or "")
+        if status in {"running"}:
+            job["status"] = "interrupted"
+            job["retry_safe"] = False
+            job.setdefault("attempts", int(job.get("attempts") or 0) or 1)
+            uncertain = True
+            changed = True
+        elif status == "queued" and rec.get("status") == "interrupted":
+            # Never started: safe to retry later.
+            job.setdefault("retry_safe", True)
+    if uncertain:
+        rec["uncertain"] = True
+        changed = True
+    jobs = rec.get("jobs") or []
+    if rec.get("status") == "interrupted" and any(job.get("status") == "done" for job in jobs):
+        rec["status"] = "partial" if any(job.get("status") != "done" for job in jobs) else "done"
+        changed = True
+    return changed
+
+
 def persist_batch(rec: Dict[str, Any]) -> None:
     batch_id = str(rec.get("id") or "").strip()
     if not valid_batch_id(batch_id):
@@ -1733,6 +1977,10 @@ def persist_batch(rec: Dict[str, Any]) -> None:
         "session_id": rec.get("session_id"),
         "parent": rec.get("parent"),
         "template": rec.get("template"),
+        "request_id": rec.get("request_id"),
+        "fingerprint": rec.get("fingerprint"),
+        "retry_of": rec.get("retry_of"),
+        "uncertain": rec.get("uncertain"),
         "jobs": [
             {
                 "id": item.get("id"),
@@ -1741,10 +1989,19 @@ def persist_batch(rec: Dict[str, Any]) -> None:
                 "status": item.get("status"),
                 "provider": item.get("provider"),
                 "model": item.get("model"),
+                **{key: item.get(key) for key in STUDIO_MODEL_SELECTION_FIELDS},
                 "quality": item.get("quality"),
                 "resolution": item.get("resolution"),
+                "draft": item.get("draft"),
+                "prompt": item.get("prompt"),
+                **{key: item.get(key) for key in ("aspect", "profile", "template", "parent", "session_id", "mode", "requirements", "base_draft")},
+                "images": list(item.get("images") or []),
+                "reference_roles": list(item.get("reference_roles") or []),
+                "chain_prev": item.get("chain_prev"),
                 "started_at": item.get("started_at"),
                 "finished_at": item.get("finished_at"),
+                "attempts": item.get("attempts"),
+                "retry_safe": item.get("retry_safe"),
                 "result": (
                     redact_cli_payload(item.get("result"))
                     if isinstance(item.get("result"), dict)
@@ -1755,27 +2012,34 @@ def persist_batch(rec: Dict[str, Any]) -> None:
         ],
     }
     atomic_write_text(target, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
+    request_id = str(rec.get("request_id") or "").strip()
+    if request_id and rec.get("fingerprint"):
+        index_request_id(request_id, batch_id, str(rec.get("fingerprint")))
 
 
 def ensure_batches_loaded() -> None:
     global _BATCHES_LOADED
-    if _BATCHES_LOADED:
-        return
-    _BATCHES_LOADED = True
-    if not BATCH_DIR.is_dir():
-        return
-    for path in BATCH_DIR.glob("*.json"):
-        try:
-            rec = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(rec, dict) or not rec.get("id"):
-            continue
-        if rec.get("status") == "running":
-            rec["status"] = "interrupted"
-            persist_batch(rec)
-        with _BATCH_LOCK:
-            _BATCHES.setdefault(str(rec["id"]), rec)
+    # All callers wait for durable request IDs to be rebuilt before accepting
+    # new work. Publish loaded only when the complete index is ready.
+    with _BATCH_LOAD_LOCK:
+        if _BATCHES_LOADED:
+            return
+        if BATCH_DIR.is_dir():
+            for path in BATCH_DIR.glob("*.json"):
+                try:
+                    rec = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(rec, dict) or not valid_batch_id(rec.get("id")):
+                    continue
+                if _mark_interrupted_record(rec):
+                    persist_batch(rec)
+                request_id = str(rec.get("request_id") or "").strip()
+                if request_id and rec.get("fingerprint"):
+                    index_request_id(request_id, str(rec["id"]), str(rec.get("fingerprint")))
+                with _BATCH_LOCK:
+                    _BATCHES.setdefault(str(rec["id"]), rec)
+        _BATCHES_LOADED = True
 
 
 def _set_job(batch_id: str, index: int, **fields: Any) -> None:
@@ -1787,71 +2051,225 @@ def _set_job(batch_id: str, index: int, **fields: Any) -> None:
         status = str(fields.get("status") or "")
         if status == "running" and not job.get("started_at") and "started_at" not in fields:
             fields["started_at"] = time.time()
-        if status in {"done", "failed", "interrupted"} and not job.get("finished_at") and "finished_at" not in fields:
+        if status == "running":
+            fields.setdefault("attempts", int(job.get("attempts") or 0) + 1)
+            fields.setdefault("retry_safe", False)
+        if status in {"done", "failed", "interrupted", "skipped"} and not job.get("finished_at") and "finished_at" not in fields:
             fields["finished_at"] = time.time()
+        if status == "done":
+            fields.setdefault("retry_safe", True)
+        if status in {"failed", "skipped"}:
+            result = fields.get("result") or {}
+            fields.setdefault("retry_safe", not bool(result.get("uncertain") or result.get("retry_safe") is False))
+        if status == "interrupted":
+            fields.setdefault("retry_safe", False)
         job.update(fields)
         persist_batch(rec)
 
 
-def _finish_batch(batch_id: str, status: str) -> None:
+def derive_batch_status(rec: Dict[str, Any]) -> str:
+    jobs = [item for item in (rec.get("jobs") or []) if isinstance(item, dict)]
+    if not jobs:
+        return str(rec.get("status") or "failed")
+    statuses = [str(item.get("status") or "queued") for item in jobs]
+    if any(status in _ACTIVE_BATCH_STATUSES for status in statuses) or str(rec.get("status") or "") in _ACTIVE_BATCH_STATUSES:
+        if str(rec.get("status") or "") in _ACTIVE_BATCH_STATUSES:
+            return str(rec.get("status"))
+    done = sum(1 for status in statuses if status in _DONE_JOB_STATUSES)
+    unfinished = sum(1 for status in statuses if status in _UNFINISHED_JOB_STATUSES)
+    if done and unfinished:
+        return "partial"
+    if done == len(statuses):
+        return "done"
+    if any(status == "interrupted" for status in statuses):
+        return "interrupted"
+    return "failed"
+
+
+def _finish_batch(batch_id: str, status: Optional[str] = None) -> None:
     with _BATCH_LOCK:
         rec = _BATCHES.get(batch_id)
         if rec:
-            rec["status"] = status
+            rec["status"] = status or derive_batch_status({**rec, "status": "finished"})
             rec["finished"] = time.time()
             persist_batch(rec)
 
 
-def execute_series(batch_id: str, jobs: List[Dict[str, Any]]) -> None:
+def execute_series(batch_id: str, jobs: List[Dict[str, Any]], *, only_indexes: Optional[List[int]] = None) -> None:
     prev: Optional[str] = None
+    allowed = set(only_indexes) if only_indexes is not None else None
     for index, job in enumerate(jobs):
+        if allowed is not None and index not in allowed:
+            if job.get("status") == "done":
+                prev = saved_image_path(job.get("result") or {}) or prev
+            continue
         _set_job(batch_id, index, status="running")
-        if prev and job.get("chain_prev"):
-            images = [prev] + [item for item in (job.get("images") or []) if item != prev]
-            job = dict(job)
-            job["images"] = images
-        result = _run_one_job(job)
+        working = dict(job)
+        if prev and working.get("chain_prev"):
+            images = [prev] + [item for item in (working.get("images") or []) if item != prev]
+            old_roles = list(working.get("reference_roles") or [])
+            original_refs = list(working.get("images") or [])
+            working["reference_roles"] = ["auto"] + [old_roles[i] if i < len(old_roles) else "auto" for i, item in enumerate(original_refs) if item != prev]
+            working["images"] = images
+        result = _run_one_job(working)
         _set_job(batch_id, index, status="done" if result.get("success") else "failed", result=result)
         if not result.get("success"):
             for later in range(index + 1, len(jobs)):
-                _set_job(batch_id, later, status="skipped")
-            _finish_batch(batch_id, "failed")
+                if allowed is not None and later not in allowed:
+                    continue
+                with _BATCH_LOCK:
+                    existing = (_BATCHES.get(batch_id) or {}).get("jobs") or []
+                    if later < len(existing) and existing[later].get("status") == "done":
+                        continue
+                _set_job(batch_id, later, status="skipped", retry_safe=True)
+            _finish_batch(batch_id)
             return
         prev = saved_image_path(result) or prev
-    _finish_batch(batch_id, "done")
+    _finish_batch(batch_id)
 
 
-def execute_parallel(batch_id: str, jobs: List[Dict[str, Any]]) -> None:
-    workers = min(MAX_PARALLEL, max(1, len(jobs)))
+def execute_parallel(batch_id: str, jobs: List[Dict[str, Any]], *, only_indexes: Optional[List[int]] = None) -> None:
+    indexes = [index for index, _ in enumerate(jobs) if only_indexes is None or index in only_indexes]
+    workers = min(MAX_PARALLEL, max(1, len(indexes) or 1))
 
     def run_index(index: int, job: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         _set_job(batch_id, index, status="running")
         return index, _run_one_job(job)
 
-    failed = False
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(run_index, index, job) for index, job in enumerate(jobs)]
+        futures = [pool.submit(run_index, index, jobs[index]) for index in indexes]
         for future in as_completed(futures):
             index, result = future.result()
             ok = bool(result.get("success"))
-            failed = failed or not ok
             _set_job(batch_id, index, status="done" if ok else "failed", result=result)
-    _finish_batch(batch_id, "failed" if failed else "done")
+    _finish_batch(batch_id)
 
 
-def _worker(batch_id: str, mode: str, jobs: List[Dict[str, Any]]) -> None:
+def _worker(
+    batch_id: str,
+    mode: str,
+    jobs: List[Dict[str, Any]],
+    only_indexes: Optional[List[int]] = None,
+) -> None:
     try:
         if mode == "series":
-            execute_series(batch_id, jobs)
+            execute_series(batch_id, jobs, only_indexes=only_indexes)
         else:
-            execute_parallel(batch_id, jobs)
+            execute_parallel(batch_id, jobs, only_indexes=only_indexes)
     except Exception as exc:  # noqa: BLE001
         # Board 2026-08-23 P2-2: the failure reason must reach disk, not just memory.
         with _BATCH_LOCK:
             rec = _BATCHES.get(batch_id)
             if rec:
                 rec["error"] = redact_public_text(str(exc))
-        _finish_batch(batch_id, "failed")
+                for item in rec.get("jobs") or []:
+                    if item.get("status") == "running":
+                        item.update(status="interrupted", retry_safe=False, finished_at=time.time())
+                        rec["uncertain"] = True
+        _finish_batch(batch_id)
+
+
+def launch_batch_worker(batch_id: str, mode: str, jobs: List[Dict[str, Any]], only_indexes: Optional[List[int]] = None) -> None:
+    """A durable reservation must remain recoverable if no thread can start."""
+    completed = threading.Event()
+
+    def tracked_worker():
+        try:
+            _worker(batch_id, mode, jobs, only_indexes)
+        finally:
+            # _worker has exited its executor and synchronous child pipelines.
+            completed.set()
+
+    try:
+        thread = threading.Thread(target=tracked_worker, daemon=True)
+        with _BATCH_WORKERS_LOCK:
+            _BATCH_WORKERS[thread] = completed
+            try:
+                thread.start()
+            except Exception:
+                _BATCH_WORKERS.pop(thread, None)
+                raise
+    except Exception as exc:  # noqa: BLE001
+        with _BATCH_LOCK:
+            rec = _BATCHES.get(batch_id)
+            if rec is None:
+                return
+            rec["error"] = redact_public_text(f"无法启动任务执行线程：{exc}")
+            for item in rec.get("jobs") or []:
+                if item.get("status") == "queued":
+                    # _worker sets running durably before a provider is invoked.
+                    item["retry_safe"] = True
+                elif item.get("status") == "running":
+                    item.update(status="interrupted", retry_safe=False, finished_at=time.time())
+                    rec["uncertain"] = True
+        _finish_batch(batch_id)
+
+
+def shutdown_studio_server(server, on_drained=None) -> None:
+    """Drain every accepted HTTP writer, then its background work, under the lease."""
+    finished = threading.Event()
+    errors = []
+    request_threads = getattr(server, "_threads", ())
+    request_threads = tuple(request_threads) if isinstance(request_threads, list) else ()
+
+    def drain():
+        try:
+            while True:
+                try:
+                    server.server_close()
+                    break
+                except KeyboardInterrupt:
+                    continue
+                except BaseException as exc:
+                    errors.append(exc)
+                    break
+            # serve_forever has stopped accepting requests. Snapshot HTTP threads
+            # before close so even a failed close cannot skip their final writes.
+            for thread in request_threads:
+                thread.join()
+            # All batch launch paths belong to HTTP handlers; only now is a
+            # worker snapshot safe, including handlers that launched during close.
+            while True:
+                with _BATCH_WORKERS_LOCK:
+                    workers = tuple(_BATCH_WORKERS.items())
+                if not workers:
+                    break
+                for thread, completed in workers:
+                    completed.wait()
+                    thread.join()
+                    with _BATCH_WORKERS_LOCK:
+                        _BATCH_WORKERS.pop(thread, None)
+        except BaseException as exc:
+            # No proof that all writers stopped: retain the lease until process
+            # exit, rather than waking main and releasing it on an error.
+            print(f"STORE_DRAIN_FAILED: keeping the store locked: {exc}", file=sys.stderr, flush=True)
+            return
+        if on_drained is not None:
+            on_drained()
+        finished.set()
+
+    # SIGINT is delivered to main, never this thread. Keeping actual joins here
+    # avoids a repeated Ctrl-C interrupting stdlib join and losing its tracking.
+    closer = threading.Thread(target=drain, daemon=False)
+    try:
+        closer.start()
+    except BaseException as exc:
+        print(f"STORE_DRAIN_FAILED: keeping the store locked: {exc}", file=sys.stderr, flush=True)
+    while True:
+        try:
+            finished.wait()
+            break
+        except KeyboardInterrupt:
+            continue
+    if errors:
+        raise errors[0]
+
+
+def job_retry_safe(item: Dict[str, Any]) -> bool:
+    if "retry_safe" in item:
+        return bool(item.get("retry_safe"))
+    status = str(item.get("status") or "")
+    return status in _SAFE_RETRY_JOB_STATUSES
 
 
 def batch_public(rec: Dict[str, Any]) -> Dict[str, Any]:
@@ -1859,35 +2277,70 @@ def batch_public(rec: Dict[str, Any]) -> Dict[str, Any]:
     results = []
     for item in rec.get("jobs") or []:
         result = item.get("result") if isinstance(item.get("result"), dict) else None
+        status = item.get("status") or "queued"
         row = {
             "id": item.get("id"),
             "style": item.get("style"),
             "beat": item.get("beat"),
-            "status": item.get("status") or "queued",
+            "status": status,
+            "attempts": int(item.get("attempts") or 0),
+            "retry_safe": job_retry_safe(item),
+            **{key: item.get(key) for key in STUDIO_MODEL_SELECTION_FIELDS},
         }
         if result:
             row["error"] = result.get("error")
             row["warning"] = result.get("warning")
             row["image"] = result.get("image") or result.get("saved_image")
-            results.append(result)
+            if result.get("success"):
+                public_result = dict(result)
+                public_result["image_id"] = None
+                raw = result.get("image") or result.get("saved_image")
+                if raw:
+                    path = Path(str(raw))
+                    if not path.is_absolute():
+                        path = OUTPUTS / path
+                    if is_under(path, OUTPUTS):
+                        public_result["image_id"] = path.resolve().relative_to(OUTPUTS.resolve()).as_posix()
+                results.append(public_result)
+        elif item.get("error"):
+            row["error"] = item.get("error")
         jobs.append(row)
     status = str(rec.get("status") or "running")
+    if status not in _ACTIVE_BATCH_STATUSES:
+        status = derive_batch_status({**rec, "status": status})
     done = sum(1 for item in rec.get("jobs") or [] if item.get("status") == "done")
+    total = len(rec.get("jobs") or [])
     error = rec.get("error")
     if not error:
         for row in jobs:
             if row.get("error"):
                 error = row["error"]
                 break
+    retryable = any(
+        str(item.get("status") or "") in _UNFINISHED_JOB_STATUSES and job_retry_safe(item)
+        for item in rec.get("jobs") or []
+    ) or any(
+        str(item.get("status") or "") in _UNFINISHED_JOB_STATUSES and not job_retry_safe(item)
+        for item in rec.get("jobs") or []
+    )
+    uncertain = bool(rec.get("uncertain")) or any(
+        str(item.get("status") or "") in _UNFINISHED_JOB_STATUSES and not job_retry_safe(item)
+        for item in rec.get("jobs") or []
+    )
     return {
         # The snapshot itself succeeded; the batch outcome lives in `status`, so a
         # failed batch reaches the UI as data instead of a transport error.
         "success": True,
         "batch_id": rec.get("id"),
+        "request_id": rec.get("request_id"),
         "mode": rec.get("mode"),
         "status": status,
         "error": error,
         "done": done,
+        "total": total,
+        "retry_of": rec.get("retry_of"),
+        "retryable": bool(retryable and status not in _ACTIVE_BATCH_STATUSES),
+        "uncertain": uncertain,
         "session_id": rec.get("session_id"),
         "jobs": jobs,
         "results": results,
@@ -1913,18 +2366,39 @@ def _normalize_batch_mode(mode: str, jobs: List[Dict[str, Any]]) -> str:
     return "series" if any(job.get("chain_prev") for job in jobs) else ("parallel" if len(jobs) > 1 else "single")
 
 
-def normalize_studio_jobs(jobs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def normalize_studio_jobs(jobs: List[Dict[str, Any]], *, mode: str = "") -> List[Dict[str, Any]]:
+    for index, row in enumerate(jobs):
+        images = row.get("images") or []
+        roles = row.get("reference_roles") or []
+        if not isinstance(images, list) or not all(isinstance(item, str) for item in images):
+            raise ValueError("images must be a list of library IDs")
+        if not isinstance(roles, list) or len(roles) > len(images) or any(role not in {"auto", "identity", "style", "layout", "product"} for role in roles):
+            raise ValueError("reference_roles must match images and use known roles")
+        row["reference_roles"] = roles + ["auto"] * (len(images) - len(roles))
+        cap = None
+        contract = _load_image_contract()
+        if contract is not None:
+            cap = contract.provider_capability(str(row.get("provider") or ""), str(row.get("model") or "")).get("max_reference_images")
+        # Four is the existing local upload/storage boundary, not a claim about
+        # an unknown provider limit. Known lower limits take precedence.
+        limit = min(4, cap) if isinstance(cap, int) else 4
+        reserve = int(mode == "series" and index > 0 and bool(row.get("chain_prev")))
+        if len(images) + reserve > limit:
+            raise ValueError(f"当前任务最多可带 {limit} 张参考图（含系列前一张），请减少后再确认")
     if studio_fixture_enabled():
+        for row in jobs:
+            row.update(studio_model_selection_context(row.get("provider"), row.get("model")))
         return jobs
     providers = current_studio_providers()
     model_pairs = {
-        (str(row.get("provider") or ""), str(row.get("model") or ""))
+        (str(row.get("provider") or ""), str(row.get("model") or "")): row
         for row in studio_models_payload().get("models") or []
     }
     normalized: List[Dict[str, Any]] = []
-    for raw in jobs:
+    for index, raw in enumerate(jobs):
         row = dict(raw)
-        provider = resolve_studio_provider(row.get("provider"), providers)
+        wanted = studio_brief_provider(row.get("provider"), providers, row.get("model"))
+        provider = resolve_studio_provider(wanted, providers)
         settings = normalize_studio_generation_settings(
             provider,
             row.get("model"),
@@ -1937,15 +2411,51 @@ def normalize_studio_jobs(jobs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if model and (provider, model) not in model_pairs:
             raise ValueError(f"模型 {model} 不属于 {provider} 通路，请在设置里换一个模型或通路")
         aspect = str(row.get("aspect") or "")
-        if aspect and aspect not in provider_aspects(provider):
-            raise ValueError(f"{provider} 只能出 {' / '.join(provider_aspects(provider))}，不支持 {aspect}")
+        allowed_aspects = tuple(model_pairs.get((provider, model), {}).get("aspects") or ())
+        if aspect and aspect not in allowed_aspects:
+            raise ValueError(f"{provider} / {model} 只能出 {' / '.join(allowed_aspects)}，不支持 {aspect}")
         for image_raw in row.get("images") or []:
             reference_image_path(image_raw)
         row["provider"] = provider
         row["model"] = model
         row["resolution"] = settings["resolution"]
+        row.update(studio_model_selection_context(provider, model))
+        contract = _load_image_contract()
+        cap = contract.provider_capability(provider, model).get("max_reference_images") if contract is not None else None
+        reserve = int(mode == "series" and index > 0 and bool(row.get("chain_prev")))
+        if isinstance(cap, int) and len(row.get("images") or []) + reserve > cap:
+            raise ValueError(f"{provider} 最多 {cap} 张参考图（含系列前一张），请减少后再确认")
         normalized.append(row)
     return normalized
+
+
+def _lookup_request_locked(request_id: str, fingerprint: str) -> Optional[Dict[str, Any]]:
+    entry = _REQUEST_INDEX.get(request_id)
+    if not entry:
+        return None
+    existing_fp = str(entry.get("fingerprint") or "")
+    if existing_fp and existing_fp != fingerprint:
+        raise StudioConflictError("同一 request_id 已用于不同任务内容", code="REQUEST_ID_CONFLICT")
+    batch_id = str(entry.get("batch_id") or "")
+    rec = _BATCHES.get(batch_id)
+    if rec is None:
+        return None
+    return rec
+
+
+def latest_retry_descendant_locked(batch_id: str) -> Optional[Dict[str, Any]]:
+    """Follow durable retry_of edges; a stale parent cannot start a second branch."""
+    seen = {batch_id}
+    latest = None
+    while True:
+        children = [item for key, item in _BATCHES.items() if key not in seen and item.get("retry_of") == batch_id]
+        if not children:
+            return latest
+        # For old stores that already contain a fork, resume active work first.
+        latest = max(children, key=lambda item: (item.get("status") in _ACTIVE_BATCH_STATUSES,
+                                                float(item.get("started") or 0), str(item.get("id") or "")))
+        batch_id = str(latest.get("id") or "")
+        seen.add(batch_id)
 
 
 def start_confirm_generate(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -1958,49 +2468,77 @@ def start_confirm_generate(body: Dict[str, Any]) -> Dict[str, Any]:
     jobs = [dict(item) for item in raw_jobs if isinstance(item, dict)]
     if not jobs:
         raise ValueError("没有可生成的任务，请返回重新整理。")
-    with _BATCH_LOCK:
-        active = sum(1 for item in _BATCHES.values() if item.get("status") in {"queued", "running"})
-        if active >= MAX_ACTIVE_BATCHES:
-            raise ValueError(f"本机已有 {MAX_ACTIVE_BATCHES} 批任务在运行，请等它们完成后再开始；右上角“素材库”可查看进度。")
-    jobs = normalize_studio_jobs(jobs)
+    request_id = parse_request_id(body.get("request_id"))
     mode = _normalize_batch_mode(str(body.get("mode") or jobs[0].get("mode") or "single"), jobs)
-    batch_id = uuid.uuid4().hex[:12]
+    fingerprint = jobs_fingerprint(jobs, mode=mode, context={key: body.get(key) for key in ("session_id", "parent", "template")})
+    with _BATCH_LOCK:
+        if request_id:
+            existing = _lookup_request_locked(request_id, fingerprint)
+            if existing is not None:
+                return batch_public(existing)
+    jobs = normalize_studio_jobs(jobs, mode=mode)
     session_id = str(body.get("session_id") or jobs[0].get("session_id") or uuid.uuid4().hex[:12])
     parent = str(body.get("parent") or jobs[0].get("parent") or "").strip() or None
     template = str(body.get("template") or jobs[0].get("template") or "").strip() or None
-    stamped = []
-    for job in jobs:
-        row = dict(job)
-        row["session_id"] = session_id
-        row["batch_id"] = batch_id
-        row["mode"] = mode
-        if parent:
-            row["parent"] = parent
-        if template:
-            row["template"] = template
-        stamped.append(row)
-    record = {
-        "id": batch_id,
-        "mode": mode,
-        "status": "running",
-        "started": time.time(),
-        "session_id": session_id,
-        "parent": parent,
-        "template": template,
-        "jobs": [{**job, "status": "queued", "result": None} for job in stamped],
-    }
+
     with _BATCH_LOCK:
-        stale = [key for key, item in _BATCHES.items() if time.time() - float(item.get("started") or 0) > 86400]
+        if request_id:
+            existing = _lookup_request_locked(request_id, fingerprint)
+            if existing is not None:
+                return batch_public(existing)
+        stale = [key for key, item in _BATCHES.items() if not item.get("request_id") and item.get("status") not in _ACTIVE_BATCH_STATUSES and time.time() - float(item.get("started") or 0) > 86400]
         for key in stale:
             _BATCHES.pop(key, None)
-        active = sum(1 for item in _BATCHES.values() if item.get("status") in {"queued", "running"})
+        active = sum(1 for item in _BATCHES.values() if item.get("status") in _ACTIVE_BATCH_STATUSES)
         if active >= MAX_ACTIVE_BATCHES:
             raise ValueError(f"本机已有 {MAX_ACTIVE_BATCHES} 批任务在运行，请等它们完成后再开始；右上角“素材库”可查看进度。")
+        batch_id = uuid.uuid4().hex[:12]
+        stamped = []
+        for job in jobs:
+            row = dict(job)
+            row["session_id"] = session_id
+            row["batch_id"] = batch_id
+            row["mode"] = mode
+            if parent:
+                row["parent"] = parent
+            if template:
+                row["template"] = template
+            stamped.append(row)
+        record = {
+            "id": batch_id,
+            "mode": mode,
+            "status": "running",
+            "started": time.time(),
+            "session_id": session_id,
+            "parent": parent,
+            "template": template,
+            "request_id": request_id,
+            "fingerprint": fingerprint,
+            "retry_of": None,
+            "uncertain": False,
+            "jobs": [
+                {
+                    **job,
+                    "status": "queued",
+                    "result": None,
+                    "attempts": 0,
+                    "retry_safe": True,
+                }
+                for job in stamped
+            ],
+        }
         _BATCHES[batch_id] = record
-        persist_batch(record)
-    exec_mode = "series" if mode == "series" else "parallel"
-    thread = threading.Thread(target=_worker, args=(batch_id, exec_mode, stamped), daemon=True)
-    thread.start()
+        try:
+            persist_batch(record)
+        except OSError:
+            _BATCHES.pop(batch_id, None)
+            if request_id:
+                _REQUEST_INDEX.pop(request_id, None)
+            raise
+        start_worker = True
+    if start_worker:
+        exec_mode = "series" if mode == "series" else "parallel"
+        launch_batch_worker(batch_id, exec_mode, stamped)
     return batch_public(record)
 
 
@@ -2021,12 +2559,254 @@ def get_batch(batch_id: str) -> Optional[Dict[str, Any]]:
         return None
     if not isinstance(rec, dict):
         return None
-    if rec.get("status") == "running":
-        rec["status"] = "interrupted"
+    if _mark_interrupted_record(rec):
         persist_batch(rec)
     with _BATCH_LOCK:
         _BATCHES[str(rec.get("id") or batch_id)] = rec
     return batch_public(rec)
+
+
+def get_batch_by_request_id(request_id: str) -> Optional[Dict[str, Any]]:
+    request_id = str(request_id or "").strip()
+    if not valid_request_id(request_id):
+        return None
+    ensure_batches_loaded()
+    with _BATCH_LOCK:
+        entry = _REQUEST_INDEX.get(request_id)
+        batch_id = str((entry or {}).get("batch_id") or "")
+        if batch_id and batch_id in _BATCHES:
+            return batch_public(_BATCHES[batch_id])
+    # Disk scan fallback if index was rebuilt incompletely.
+    if not BATCH_DIR.is_dir():
+        return None
+    for path in BATCH_DIR.glob("*.json"):
+        try:
+            rec = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(rec, dict) and str(rec.get("request_id") or "") == request_id:
+            if _mark_interrupted_record(rec):
+                persist_batch(rec)
+            with _BATCH_LOCK:
+                _BATCHES[str(rec.get("id") or "")] = rec
+                if rec.get("fingerprint"):
+                    index_request_id(request_id, str(rec.get("id")), str(rec.get("fingerprint")))
+            return batch_public(rec)
+    return None
+
+
+def start_retry_batch(body: Dict[str, Any]) -> Dict[str, Any]:
+    ensure_batches_loaded()
+    batch_id = str(body.get("batch_id") or "").strip()
+    if not valid_batch_id(batch_id):
+        raise ValueError("batch_id invalid")
+    request_id = parse_request_id(body.get("request_id"), required=True)
+    allow_uncertain = body.get("allow_uncertain", False)
+    if type(allow_uncertain) is not bool:
+        raise ValueError("allow_uncertain must be a boolean")
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {"batch_id": batch_id, "request_id": request_id, "allow_uncertain": allow_uncertain},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+    # Ensure source is resident before taking the mutation lock (avoid lock re-entry).
+    if get_batch(batch_id) is None:
+        raise ValueError("batch not found")
+
+    with _BATCH_LOCK:
+        existing = _lookup_request_locked(request_id or "", fingerprint)
+        if existing is not None:
+            return batch_public(existing)
+        source = _BATCHES.get(batch_id)
+        if source is None:
+            raise ValueError("batch not found")
+        if str(source.get("status") or "") in _ACTIVE_BATCH_STATUSES:
+            raise StudioConflictError("原任务仍在运行，不能新建重试批", code="BATCH_RUNNING")
+        descendant = latest_retry_descendant_locked(batch_id)
+        if descendant is not None:
+            raise StudioConflictError("该批已有后续重试，请继续已有任务", code="RETRY_SUPERSEDED",
+                                      existing_batch=batch_public(descendant))
+        retry_indexes: List[int] = []
+        stamped_jobs: List[Dict[str, Any]] = []
+        for index, item in enumerate(source.get("jobs") or []):
+            row = dict(item)
+            status = str(row.get("status") or "")
+            if status == "done" and isinstance(row.get("result"), dict) and row["result"].get("success"):
+                stamped_jobs.append(row)
+                continue
+            if status in _SAFE_RETRY_JOB_STATUSES and job_retry_safe(row):
+                retry_indexes.append(index)
+                row = {
+                    **{key: value for key, value in row.items() if key not in {"result", "error", "finished_at", "started_at"}},
+                    "status": "queued",
+                    "result": None,
+                    "retry_safe": True,
+                    "attempts": int(row.get("attempts") or 0),
+                }
+                stamped_jobs.append(row)
+                continue
+            if status == "interrupted" or not job_retry_safe(row):
+                if not allow_uncertain:
+                    raise StudioConflictError(
+                        "存在未知结果的尝试，默认拒绝自动再调用；请显式 allow_uncertain 后重试",
+                        code="UNKNOWN_ATTEMPT",
+                    )
+                retry_indexes.append(index)
+                row = {
+                    **{key: value for key, value in row.items() if key not in {"result", "error", "finished_at", "started_at"}},
+                    "status": "queued",
+                    "result": None,
+                    "retry_safe": False,
+                    "attempts": int(row.get("attempts") or 0),
+                }
+                stamped_jobs.append(row)
+                continue
+            stamped_jobs.append(row)
+        if not retry_indexes:
+            raise ValueError("没有可重试的未完成项")
+        active = sum(1 for item in _BATCHES.values() if item.get("status") in _ACTIVE_BATCH_STATUSES)
+        if active >= MAX_ACTIVE_BATCHES:
+            raise ValueError(f"本机已有 {MAX_ACTIVE_BATCHES} 批任务在运行，请等它们完成后再开始；右上角“素材库”可查看进度。")
+        new_id = uuid.uuid4().hex[:12]
+        session_id = source.get("session_id")
+        parent = source.get("parent")
+        mode = source.get("mode") or "parallel"
+        for job in stamped_jobs:
+            job["session_id"] = session_id
+            job["batch_id"] = new_id
+            job["mode"] = mode
+            if parent:
+                job["parent"] = parent
+        record = {
+            "id": new_id,
+            "mode": mode,
+            "status": "running",
+            "started": time.time(),
+            "session_id": session_id,
+            "parent": parent,
+            "template": source.get("template"),
+            "request_id": request_id,
+            "fingerprint": fingerprint,
+            "retry_of": batch_id,
+            "uncertain": False,
+            "jobs": stamped_jobs,
+        }
+        _BATCHES[new_id] = record
+        try:
+            persist_batch(record)
+        except OSError:
+            _BATCHES.pop(new_id, None)
+            _REQUEST_INDEX.pop(request_id or "", None)
+            raise
+        exec_jobs = stamped_jobs
+        exec_mode = "series" if mode == "series" else "parallel"
+        only = retry_indexes
+    launch_batch_worker(new_id, exec_mode, exec_jobs, only)
+    return batch_public(record)
+
+
+def load_artifact_ops() -> Any:
+    global _artifact_ops_module
+    if _artifact_ops_module is not None:
+        return _artifact_ops_module
+    if str(WORKSPACE / "scripts") not in sys.path:
+        sys.path.insert(0, str(WORKSPACE / "scripts"))
+    try:
+        import artifact_ops  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        raise StudioServiceError(
+            "缺少 scripts/artifact_ops.py（由主控提供）",
+            status=503,
+            code="OPTIONAL_DEPENDENCY_MISSING",
+        ) from exc
+    _artifact_ops_module = artifact_ops
+    return artifact_ops
+
+
+def run_export(body: Dict[str, Any]) -> Dict[str, Any]:
+    image_id = str(body.get("image") or "").strip()
+    if not image_id:
+        raise ValueError("image is required")
+    if Path(image_id).is_absolute() or ".." in Path(image_id).parts:
+        # Library IDs only — never accept arbitrary host paths.
+        raise ValueError("image must be a library id")
+    source = resolve_library_image(image_id)
+    width = body.get("width")
+    height = body.get("height")
+    if type(width) is not int or type(height) is not int:
+        raise ValueError("width/height must be integers")
+    if width < 1 or height < 1 or width > 16384 or height > 16384:
+        raise ValueError("width/height out of range")
+    fmt = str(body.get("format") or "png").strip().lower() or "png"
+    if fmt not in {"png", "jpeg", "webp"}:
+        raise ValueError("unsupported export format")
+    fit = str(body.get("fit") or "contain").strip().lower() or "contain"
+    if fit not in {"contain", "cover"}:
+        raise ValueError("fit must be contain or cover")
+    background = str(body.get("background") or "transparent")
+    quality = body.get("quality", 92)
+    focus_x = body.get("focus_x", 0.5)
+    focus_y = body.get("focus_y", 0.5)
+    if not is_under(IMAGE_DIR, OUTPUTS):
+        raise ValueError("导出目录必须位于当前素材库内")
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    suffix = {"png": ".png", "jpeg": ".jpg", "webp": ".webp"}[fmt]
+    output = IMAGE_DIR / f"{uuid.uuid4().hex[:10]}-export{suffix}"
+    ops = load_artifact_ops()
+    try:
+        exported = ops.export_artifact(
+            source,
+            output,
+            width=width,
+            height=height,
+            format=fmt,
+            fit=fit,
+            background=background,
+            quality=quality,
+            focus_x=focus_x,
+            focus_y=focus_y,
+            overwrite=False,
+            metadata={"source_id": image_id},
+        )
+    except Exception as exc:  # noqa: BLE001
+        code = getattr(exc, "code", None)
+        if code == "OPTIONAL_DEPENDENCY_MISSING":
+            raise StudioServiceError(str(exc), status=503, code=code) from exc
+        if exc.__class__.__name__ == "ArtifactError":
+            raise StudioServiceError(str(exc), status=500 if code == "ARTIFACT_COMMIT_FAILED" else 400, code=str(code or "ARTIFACT_INVALID")) from exc
+        raise
+    image_path = Path(str((exported or {}).get("image") or output))
+    if image_path.is_file():
+        write_media_receipt(
+            image_path,
+            {
+                "success": True,
+                "model_calls": 0,
+                "model_evidence": "unknown",
+                "composed_from": image_id,
+                "notes": ["studio export"],
+                **{key: exported.get(key) for key in ("actual_width", "actual_height", "actual_mime", "sha256") if isinstance(exported, dict)},
+            },
+        )
+    invalidate_library_cache()
+    item = media_item(image_path) if image_path.is_file() else {"id": image_id}
+    return {"success": True, "item": item, "model_calls": 0}
+
+
+def call_build_brief(prompt: str, **kwargs: Any) -> Dict[str, Any]:
+    """Forward optional contract fields only when job.brief accepts them (agy)."""
+    params = inspect.signature(build_brief).parameters
+    has_var_kw = any(item.kind == inspect.Parameter.VAR_KEYWORD for item in params.values())
+    filtered: Dict[str, Any] = {}
+    for key, value in kwargs.items():
+        if key in {"candidate_count", "reference_roles"} and value is None:
+            continue
+        if has_var_kw or key in params:
+            filtered[key] = value
+    return build_brief(prompt, **filtered)
 
 
 def run_confirm_generate(body: Dict[str, Any]) -> Dict[str, Any]:
@@ -2074,6 +2854,9 @@ def resolve_library_image(raw: str) -> Path:
 
 def run_look(body: Dict[str, Any]) -> Dict[str, Any]:
     path = resolve_library_image(str(body.get("image") or ""))
+    allow_fallback = body.get("allow_fallback", False)
+    if type(allow_fallback) is not bool:
+        raise ValueError("allow_fallback must be a boolean")
     if studio_fixture_enabled():
         return {
             "success": True,
@@ -2085,11 +2868,16 @@ def run_look(body: Dict[str, Any]) -> Dict[str, Any]:
             "keep": ["主体还在"],
             "next": "字再大一点",
             "image": str(path),
+            "calls": 0,
+            "attempts": 0,
+            "attempted_backends": [],
+            "allow_fallback": allow_fallback,
         }
     return look_at_image(
         path,
         draft=str(body.get("draft") or ""),
         brief=str(body.get("brief") or ""),
+        allow_fallback=allow_fallback,
     )
 
 
@@ -2105,13 +2893,59 @@ def revision_restarts(message: str) -> bool:
 def run_revise(body: Dict[str, Any]) -> Dict[str, Any]:
     image = str(body.get("image") or "").strip()
     last_image = ""
+    receipt = {}
     if image:
         resolved = resolve_library_image(image)
         last_image = str(resolved.resolve().relative_to(OUTPUTS.resolve()).as_posix())
+        receipt = read_sidecar(resolved)
     message = str(body.get("message") or "").strip()
     draft = str(body.get("draft") or "").strip()
     mode = "generate" if revision_restarts(message) or not last_image else "edit"
     compiled, requirements = merge_revision_draft(draft, message)
+    original_refs = body.get("images", receipt.get("user_reference_images", receipt.get("reference_images") or []))
+    original_roles = body.get("reference_roles", receipt.get("user_reference_roles", receipt.get("reference_roles") or []))
+    user_refs = set(receipt.get("user_reference_images") or [])
+    ancestors = set()
+    ancestor = str(receipt.get("edit_base") or receipt.get("parent") or "")
+    # Migrate old receipts that only recorded parent + all sent references.
+    for _ in range(64):
+        if not ancestor:
+            break
+        try:
+            ancestor_path = resolve_library_image(ancestor)
+        except ValueError:
+            break
+        ancestor = ancestor_path.resolve().relative_to(OUTPUTS.resolve()).as_posix()
+        if ancestor in ancestors:
+            break
+        ancestors.add(ancestor)
+        ancestor_receipt = read_sidecar(ancestor_path)
+        ancestor = str(ancestor_receipt.get("edit_base") or ancestor_receipt.get("parent") or "")
+    if not isinstance(original_refs, list) or not isinstance(original_roles, list):
+        raise ValueError("images/reference_roles must be arrays")
+    if len(original_roles) > len(original_refs):
+        raise ValueError("reference_roles must match images")
+    images = [last_image] if mode == "edit" and last_image else []
+    roles = ["auto"] if images else []
+    for index, raw in enumerate(original_refs):
+        ref = resolve_library_image(str(raw)).resolve().relative_to(OUTPUTS.resolve()).as_posix()
+        role = original_roles[index] if index < len(original_roles) else "auto"
+        if role not in {"auto", "identity", "style", "layout", "product"}:
+            raise ValueError("unknown reference role")
+        if (mode == "generate" and ref == last_image) or (ref in ancestors and ref not in user_refs):
+            continue
+        if ref in images:
+            pos = images.index(ref)
+            if roles[pos] == "auto":
+                roles[pos] = role
+        else:
+            images.append(ref)
+            roles.append(role)
+    base, numbered = split_revision_draft(compiled)
+    base = strip_reference_notes(base)
+    context = " ".join([base, *numbered, message])
+    base = " ".join([base, *reference_notes(context, roles)]).strip()
+    compiled = base + ("\n" + REVISION_HEADER + "\n" + "\n".join(f"{i}. {item}" for i, item in enumerate(numbered, 1)) if numbered else "")
     return {
         "success": True,
         "preflight": "local",
@@ -2120,7 +2954,8 @@ def run_revise(body: Dict[str, Any]) -> Dict[str, Any]:
         "requirements": requirements,
         "reason": "本地合并改稿要求；确认前未调用外部文本模型",
         "backend": "local",
-        "images": [last_image] if mode == "edit" and last_image else [],
+        "images": images,
+        "reference_roles": roles,
     }
 
 
@@ -2352,7 +3187,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/batch":
             query = parse_qs(parsed.query)
             batch_id = (query.get("id") or [""])[0].strip()
-            payload = get_batch(batch_id) if batch_id else None
+            request_id = (query.get("request_id") or [""])[0].strip()
+            payload = None
+            if batch_id:
+                payload = get_batch(batch_id)
+            elif request_id:
+                payload = get_batch_by_request_id(request_id)
             if not payload:
                 self._send(*json_bytes({"success": False, "error": "batch not found"}, 404))
                 return
@@ -2391,7 +3231,7 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("resolution"),
                     providers,
                 )
-                payload = build_brief(
+                payload = call_build_brief(
                     str(body.get("prompt") or ""),
                     provider=provider,
                     template_id=str(body.get("template") or ""),
@@ -2400,8 +3240,15 @@ class Handler(BaseHTTPRequestHandler):
                     resolution=normalized["resolution"],
                     model=normalized["model"],
                     images=images,
+                    candidate_count=body.get("candidate_count"),
+                    reference_roles=body.get("reference_roles"),
                 )
                 if payload.get("success"):
+                    for job in payload.get("jobs") or []:
+                        job.update(studio_model_selection_context(
+                            job.get("provider") or provider,
+                            job.get("model") or normalized["model"],
+                        ))
                     if normalized["warning"]:
                         payload.setdefault("warnings", []).append(normalized["warning"])
                     if project:
@@ -2416,7 +3263,40 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 body = self._read_json()
                 payload = start_confirm_generate(body)
+            except StudioConflictError as exc:
+                self._send(
+                    *json_bytes({"success": False, "error": str(exc), "code": exc.code, **({"existing_batch": exc.existing_batch} if exc.existing_batch is not None else {})}, exc.status)
+                )
+                return
             except (ValueError, json.JSONDecodeError) as exc:
+                self._send(*json_bytes({"success": False, "error": str(exc)}, 400))
+                return
+            self._send(*json_bytes(payload))
+            return
+        if path == "/api/retry-batch":
+            try:
+                body = self._read_json()
+                payload = start_retry_batch(body)
+            except StudioConflictError as exc:
+                self._send(
+                    *json_bytes({"success": False, "error": str(exc), "code": exc.code, **({"existing_batch": exc.existing_batch} if exc.existing_batch is not None else {})}, exc.status)
+                )
+                return
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send(*json_bytes({"success": False, "error": str(exc)}, 400))
+                return
+            self._send(*json_bytes(payload))
+            return
+        if path == "/api/export":
+            try:
+                body = self._read_json()
+                payload = run_export(body)
+            except StudioServiceError as exc:
+                self._send(
+                    *json_bytes({"success": False, "error": str(exc), "code": exc.code}, exc.status)
+                )
+                return
+            except (ValueError, json.JSONDecodeError, OSError) as exc:
                 self._send(*json_bytes({"success": False, "error": str(exc)}, 400))
                 return
             self._send(*json_bytes(payload))
@@ -2639,37 +3519,61 @@ def main(argv: Optional[List[str]] = None) -> int:
     host = "0.0.0.0" if args.lan else args.host
     global BIND_HOST
     BIND_HOST = host
-    if studio_token_required(host):
-        issue_studio_token()
-        print(
-            f"LAN token: set cookie studio_token={STUDIO_TOKEN} for this address "
-            f"(header {STUDIO_TOKEN_HEADER} also accepted).",
-            flush=True,
-        )
-    ensure_private_storage_root(OUTPUTS, IMAGE_DIR)
-    server = ThreadingHTTPServer((host, args.port), Handler)
-    if args.ready_file:
-        ready = Path(args.ready_file).expanduser()
-        ready.parent.mkdir(parents=True, exist_ok=True)
-        tmp = ready.with_name(f".{ready.name}.{os.getpid()}.tmp")
-        tmp.write_text(f"{os.getpid()}\n", encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(str(tmp), str(ready))
-    print_studio_banner(host, args.port)
-    maybe_open_browser(public_studio_url(host, args.port), open_browser=not args.no_open)
+    writers_drained = True
+
+    def mark_writers_drained():
+        nonlocal writers_drained
+        writers_drained = True
+
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nstopped", flush=True)
-    finally:
-        if args.ready_file:
+        with studio_store_lease(OUTPUTS, safe_to_release=lambda: writers_drained):
+            if studio_token_required(host):
+                issue_studio_token()
+                print(
+                    f"LAN token: set cookie studio_token={STUDIO_TOKEN} for this address "
+                    f"(header {STUDIO_TOKEN_HEADER} also accepted).",
+                    flush=True,
+                )
+            ensure_private_storage_root(OUTPUTS, IMAGE_DIR)
+            writers_drained = False
             try:
-                Path(args.ready_file).unlink()
-            except FileNotFoundError:
-                pass
+                server = ThreadingHTTPServer((host, args.port), Handler)
+            except Exception:
+                # Construction has not accepted HTTP requests or launched jobs.
+                writers_drained = True
+                raise
+            server.daemon_threads = False
+            server.block_on_close = True
+            ready_written = False
+            try:
+                if args.ready_file:
+                    ready = Path(args.ready_file).expanduser()
+                    ready.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = ready.with_name(f".{ready.name}.{os.getpid()}.tmp")
+                    tmp.write_text(f"{os.getpid()}\n", encoding="utf-8")
+                    try:
+                        os.chmod(tmp, 0o600)
+                    except OSError:
+                        pass
+                    os.replace(str(tmp), str(ready))
+                    ready_written = True
+                print_studio_banner(host, args.port)
+                maybe_open_browser(public_studio_url(host, args.port), open_browser=not args.no_open)
+                server.serve_forever()
+            except KeyboardInterrupt:
+                print("\nstopped", flush=True)
+            finally:
+                try:
+                    shutdown_studio_server(server, on_drained=mark_writers_drained)
+                finally:
+                    if ready_written:
+                        try:
+                            ready.unlink()
+                        except FileNotFoundError:
+                            pass
+    except StoreLeaseError as exc:
+        print(str(exc), file=sys.stderr, flush=True)
+        return 2
     return 0
 
 

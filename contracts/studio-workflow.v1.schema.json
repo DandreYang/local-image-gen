@@ -1,0 +1,313 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:local-image-gen:studio-workflow:1.0",
+  "title": "Local Image Gen workflow 1.0",
+  "description": "Additive workflow fields. The approved prose contract defines operational semantics; these definitions define wire shapes.",
+  "$defs": {
+    "request_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$"
+    },
+    "reference_role": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "identity",
+        "style",
+        "layout",
+        "product"
+      ]
+    },
+    "batch_status": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "running",
+        "done",
+        "partial",
+        "failed",
+        "interrupted"
+      ]
+    },
+    "job_status": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "running",
+        "done",
+        "failed",
+        "interrupted",
+        "skipped"
+      ]
+    },
+    "confirmation": {
+      "type": "object",
+      "required": [
+        "jobs"
+      ],
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/request_id"
+        },
+        "jobs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 24,
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "draft": {
+                "type": "string"
+              },
+              "images": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "reference_roles": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/reference_role"
+                }
+              }
+            }
+          }
+        },
+        "candidate_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 24
+        }
+      }
+    },
+    "retry": {
+      "type": "object",
+      "required": [
+        "batch_id",
+        "request_id"
+      ],
+      "properties": {
+        "batch_id": {
+          "type": "string"
+        },
+        "request_id": {
+          "$ref": "#/$defs/request_id"
+        },
+        "allow_uncertain": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "batch": {
+      "type": "object",
+      "required": [
+        "success",
+        "batch_id",
+        "status",
+        "done",
+        "jobs",
+        "results"
+      ],
+      "properties": {
+        "success": {
+          "const": true
+        },
+        "batch_id": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/batch_status"
+        },
+        "done": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retry_of": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "uncertain": {
+          "type": "boolean"
+        },
+        "jobs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "status"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/job_status"
+              },
+              "retry_safe": {
+                "type": "boolean"
+              },
+              "attempts": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "image_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Canonical library ID; null is authoritative and must not trigger basename matching."
+              }
+            }
+          }
+        }
+      }
+    },
+    "export": {
+      "type": "object",
+      "required": [
+        "image",
+        "width",
+        "height"
+      ],
+      "properties": {
+        "image": {
+          "type": "string",
+          "minLength": 1
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "png",
+            "jpeg",
+            "webp"
+          ],
+          "default": "png"
+        },
+        "fit": {
+          "type": "string",
+          "enum": [
+            "contain",
+            "cover"
+          ],
+          "default": "contain"
+        },
+        "background": {
+          "type": "string",
+          "pattern": "^(transparent|#[0-9A-Fa-f]{6})$",
+          "default": "transparent"
+        },
+        "quality": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 92
+        },
+        "focus_x": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.5
+        },
+        "focus_y": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.5
+        }
+      }
+    },
+    "model_identity": {
+      "type": "object",
+      "properties": {
+        "model_requested": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model_reported": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model_evidence": {
+          "type": "string",
+          "enum": [
+            "provider_response",
+            "caller_reported",
+            "unknown"
+          ]
+        },
+        "model_semantics": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "requested_legacy",
+            null
+          ]
+        }
+      }
+    },
+    "retry_superseded": {
+      "type": "object",
+      "required": [
+        "success",
+        "code",
+        "existing_batch"
+      ],
+      "properties": {
+        "success": {
+          "const": false
+        },
+        "code": {
+          "const": "RETRY_SUPERSEDED"
+        },
+        "existing_batch": {
+          "$ref": "#/$defs/batch"
+        }
+      }
+    }
+  }
+}

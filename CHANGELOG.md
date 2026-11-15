@@ -1,6 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.2.0-preview.1 — internal preview (2026-11-15)
+
+This version freezes the single-image creation and delivery scope for internal evaluation. It is not a stable public release declaration.
+
+- Default routing now prefers Codex native images via `codex-native-default` (official Images 2.6 family). The adapter follows the official Codex Images request path; its compatibility wire model `gpt-image-2` does not pin a checkpoint. `model_reported` stays unknown unless the service explicitly reports it. Explicit provider/model choices remain authoritative.
+- Added the Nano Banana 2.1 synchronous Gemini Interactions adapter, refreshed the shared model lifecycle catalog, and corrected stale quality/default-resolution UI state. New model adapters remain unverified with real accounts.
+- Persistent request identity, refresh/restart recovery, partial-result preservation, failed-item retries and revision lineage now cover the core Studio workflow. Reference roles survive revisions, and no-people requests take precedence over identity references.
+- Added single-writer store protection, explicit native-image ingest and bounded local exact-pixel export while preserving originals and derivation receipts. Automatic routing excludes full coding-agent workers; Antigravity/Cursor require explicit experimental CLI selection and remain hidden in Studio.
+- Prior same-logic acceptance evidence: Python 574/574 (Python 3.9: 562 passed and 12 optional Pillow skips), Node 100/100, Sites 5/5, four synthetic-provider UI route cases, two fixture-browser workflows and 76 synthetic migration/rollback checks. These are recorded earlier runs, not a claim that version-only freezing reran them. No new real image/text/vision model calls were used for that acceptance.
+- Pending: real Codex native account generation/editing and output-quality/canvas acceptance, Nano Banana 2.1 live acceptance, the six-case quality evaluation, and target-platform/device/screen-reader checks. Official Images 2.6 availability is separate from evidence about this local adapter or account.
+- Outside this preview: multi-page/multi-asset workflows, task manifests, deterministic composition primitives and image-only coding-agent execution isolation. Fixed candidate packaging, installation identity and rollback are described in `docs/local-candidate.md`; a ZIP build alone does not install or publish it.
+
+## Earlier Studio development (before 0.2.0-preview.1)
+
+The entries below preserve earlier development history. Earlier model/catalog and canvas observations are snapshots; the preview entry above and the current shared catalog define the current behavior.
 
 - Studio recovery: a failed or interrupted batch snapshot is returned as data (`success: true`, `status: failed`), so the UI can show the real error and retry with current state instead of locking the page on a transport exception. Refreshing the error page keeps `retryIntent`, the error text and the current brief, so Retry still sends the same confirmation card.
 - Studio catalog: `/api/models` hides retired `gpt-image-1`; Studio only offers `gpt-image-2`. CLI `--list-models` still lists the old id.

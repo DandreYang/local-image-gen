@@ -1,0 +1,212 @@
+{
+  "schema_version": 1,
+  "document_type": "unexecuted_example_template",
+  "definition_ref": "evals/image-quality.v1.json",
+  "status": "definition_only",
+  "allowed_model_calls": 0,
+  "auto_execute": false,
+  "new_calls_in_this_change": {
+    "image_attempts": 0,
+    "image_calls": 0,
+    "text_attempts": 0,
+    "text_calls": 0
+  },
+  "mode_policy": {
+    "fixture": {
+      "include_in_real_quality_denominator": false,
+      "meaning": "本地合成/替身/fixture；可证明行为或文件合同，不证明真实生成质量。"
+    },
+    "live": {
+      "include_in_real_quality_denominator": true,
+      "meaning": "真实模型调用；必须有独立预算及实际attempt/receipt证据。",
+      "eligibility": "仅已授权、来源完整、实际生成且对应人工审核完成的指标样本；任务失败仍计入任务成功率。"
+    },
+    "unknown": {
+      "include_in_real_quality_denominator": false,
+      "meaning": "无法判定是否真实调用或证据不完整；不得当live成功或默认为fixture。"
+    }
+  },
+  "records": {
+    "fixture": [],
+    "live": [],
+    "unknown": []
+  },
+  "record_template": {
+    "case_id": null,
+    "run_id": null,
+    "mode": "unknown",
+    "status": "not_run",
+    "definition_sha256": null,
+    "authorization": {
+      "budget_id": null,
+      "max_image_calls": null,
+      "max_text_calls": null,
+      "max_attempts": null
+    },
+    "build_identity": null,
+    "request": {
+      "provider": null,
+      "model_requested": null,
+      "prompt_original": null,
+      "prompt_used": null,
+      "request_id": null,
+      "settings": null,
+      "allow_fallback": false
+    },
+    "model_reported": null,
+    "model_evidence": "unknown",
+    "inputs": null,
+    "outputs": null,
+    "receipts": null,
+    "derivation_chain": null,
+    "attempt_ledger": [],
+    "totals": {
+      "image_attempts": null,
+      "image_calls": null,
+      "text_attempts": null,
+      "text_calls": null,
+      "unknown_outcome_attempts": null,
+      "billing_unknown_attempts": null,
+      "observed_cost": null,
+      "cost_currency": null,
+      "billing_evidence": null
+    },
+    "attempt_entry_template": {
+      "attempt_id": null,
+      "kind": null,
+      "candidate_index": null,
+      "round_index": null,
+      "backend_requested": null,
+      "started_at": null,
+      "outcome": null,
+      "model_call_observed": null,
+      "provider_receipt": null,
+      "billing_state": "unknown",
+      "billing_evidence": null
+    },
+    "evidence": {
+      "deterministic_report": null,
+      "visual_review": null,
+      "fact_review": null,
+      "comparison_images": null,
+      "reviewer": null,
+      "reviewed_at": null,
+      "blind_labels": null
+    },
+    "critical_gate_results": null,
+    "scores": null,
+    "usable": null,
+    "rework_count": null,
+    "rework_reasons": null,
+    "first_attempt_usable": null,
+    "selected_by_user": null,
+    "selection_reason": null
+  },
+  "case_templates": [
+    {
+      "case_id": "Q01",
+      "mode": "unknown",
+      "status": "blocked_missing_inputs_and_budget",
+      "deterministic_checks_passed": null,
+      "manual_checks_passed": null,
+      "critical_gate_results": null,
+      "scores": {
+        "identity_preservation": null,
+        "style_transfer": null,
+        "avatar_composition": null
+      },
+      "usable": null,
+      "evidence": null
+    },
+    {
+      "case_id": "Q02",
+      "mode": "unknown",
+      "status": "definition_ready_requires_budget",
+      "deterministic_checks_passed": null,
+      "manual_checks_passed": null,
+      "critical_gate_results": null,
+      "scores": {
+        "blank_space": null,
+        "photographic_quality": null,
+        "banner_balance": null
+      },
+      "usable": null,
+      "evidence": null
+    },
+    {
+      "case_id": "Q03",
+      "mode": "unknown",
+      "status": "definition_ready_requires_frozen_text_and_budget",
+      "deterministic_checks_passed": null,
+      "manual_checks_passed": null,
+      "critical_gate_results": null,
+      "scores": {
+        "chinese_fact_accuracy": null,
+        "information_hierarchy": null,
+        "poster_design": null
+      },
+      "usable": null,
+      "evidence": null
+    },
+    {
+      "case_id": "Q04",
+      "mode": "unknown",
+      "status": "blocked_missing_input_and_budget",
+      "deterministic_checks_passed": null,
+      "manual_checks_passed": null,
+      "critical_gate_results": null,
+      "scores": {
+        "subject_preservation": null,
+        "edit_locality": null,
+        "multi_round_stability": null
+      },
+      "usable": null,
+      "evidence": null
+    },
+    {
+      "case_id": "Q05",
+      "mode": "unknown",
+      "status": "blocked_missing_inputs_and_budget",
+      "deterministic_checks_passed": null,
+      "manual_checks_passed": null,
+      "critical_gate_results": null,
+      "scores": {
+        "no_people_compliance": null,
+        "reference_role_separation": null,
+        "still_life_composition": null
+      },
+      "usable": null,
+      "evidence": null
+    },
+    {
+      "case_id": "Q06",
+      "mode": "unknown",
+      "status": "deferred_capability",
+      "deterministic_checks_passed": null,
+      "manual_checks_passed": null,
+      "critical_gate_results": null,
+      "scores": {
+        "cross_page_fact_accuracy": null,
+        "revision_locality": null,
+        "final_delivery_consistency": null
+      },
+      "usable": null,
+      "evidence": null
+    }
+  ],
+  "metrics": {
+    "eligible_live_tasks": 0,
+    "eligible_live_images": 0,
+    "pending_review_count": null,
+    "unresolved_outcome_count": null,
+    "first_attempt_usable_rate": null,
+    "per_dimension_scores": null,
+    "rework_count": null,
+    "pass_at_k": null,
+    "pass_power_k": null,
+    "fixture_count": 0,
+    "unknown_count": 0,
+    "note": "模板尚无运行记录；0只表示当前records为空，不是通过率或既有历史调用数。case_templates不是已执行结果。"
+  },
+  "completion_rule": "将record_template与对应case_template填写成独立记录，再按唯一mode归入records同名桶。pending/missing/unknown/deferred不能写passed；不得从空分母、单例smoke或挑选最好候选计算质量成功率。"
+}

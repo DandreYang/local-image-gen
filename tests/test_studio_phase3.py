@@ -74,7 +74,7 @@ class TestBatchPersist(unittest.TestCase):
         self.assertEqual(record["jobs"][0]["finished_at"], 107.0)
         self.assertEqual(persist.call_count, 2)
 
-    def test_running_batch_becomes_interrupted(self):
+    def test_running_batch_preserves_partial_success_and_marks_unknown_job(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             batches = root / ".batches"
@@ -94,10 +94,14 @@ class TestBatchPersist(unittest.TestCase):
                 server._BATCHES.clear()
                 server._BATCHES_LOADED = False
                 snap = server.get_batch("deadbeefcafe")
-            self.assertEqual(snap["status"], "interrupted")
+            self.assertEqual(snap["status"], "partial")
+            self.assertTrue(snap["uncertain"])
+            self.assertEqual(snap["results"][0]["image"], "a.png")
+            self.assertEqual(snap["jobs"][1]["status"], "interrupted")
+            self.assertFalse(snap["jobs"][1]["retry_safe"])
             self.assertEqual(snap["done"], 1)
             saved = json.loads((batches / "deadbeefcafe.json").read_text(encoding="utf-8"))
-            self.assertEqual(saved["status"], "interrupted")
+            self.assertEqual(saved["status"], "partial")
 
     def test_confirm_accepts_candidates_and_stamps_jobs(self):
         seen = []

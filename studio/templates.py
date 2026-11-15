@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Dict, List
 
 TEMPLATES: Dict[str, Dict[str, object]] = {
@@ -32,7 +33,7 @@ TEMPLATES: Dict[str, Dict[str, object]] = {
         "profile": "",
         "aspect": "3:4",
         "ban": (
-            "单张 3:4 小红书封面，不是无字课程封面，不是静物空镜。"
+            "单张 3:4 小红书封面，不是无字课程封面。"
             "用户给出的主标题必须用大号中文画进画面，副标题必须用小号中文画进画面，原文一字不改。"
             "除主副标题原文外不要再写品牌名、人名或机构名。"
             "有参考人物就必须入画：锁住同一张脸、发型、配饰、衣服颜色和姿势，不要换装、不要整容、不要加新道具。"
@@ -386,3 +387,16 @@ def default_styles(count: int) -> List[str]:
     if count <= 1:
         return ["主风格"]
     return list(palette[: max(1, min(count, 4))])
+
+
+def subject_constraints(template_id: str, *, identity: bool = False) -> str:
+    """A visual template cannot introduce a person or lock a reference identity.
+
+    Person-specific clauses only apply after the user requested a portrait or an
+    identity reference. Other clauses still preserve the selected visual format.
+    """
+    text = str(TEMPLATES[template_id].get("ban") or "")
+    if identity:
+        return text
+    person = re.compile(r"人物|人脸|人像|单人|一人|同一人|脸|身份|面孔|肤色|全身|入脚|头肩|头或|妆|服装|衣服|衣色|眼神|表情|姿态|人坐|一只手|人车树")
+    return "".join(clause for clause in re.findall(r"[^。；]+[。；]?", text) if not person.search(clause))

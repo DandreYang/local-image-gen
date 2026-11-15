@@ -1,0 +1,817 @@
+{
+  "schema_version": 1,
+  "id": "local-image-gen-image-quality-v1",
+  "status": "definition_only",
+  "created_on": "2026-11-14",
+  "allowed_model_calls": 0,
+  "auto_execute": false,
+  "scope": "六类人工视觉与事实评估定义；不是执行runner、当前模型可用性认证或质量结论。",
+  "provenance": {
+    "demand_index": "2026-11-13 product-review EVIDENCE.md S01–S14（仅脱敏需求索引）",
+    "planning": "2026-11-13 product-review BACKLOG.md C3/C4",
+    "historical_artifacts_reviewed_in_this_change": false,
+    "historical_smoke_is_golden": false,
+    "new_image_calls": 0,
+    "new_text_calls": 0
+  },
+  "future_run_authorization": {
+    "budget_id": null,
+    "provider": null,
+    "model_requested": null,
+    "model_reported": null,
+    "model_evidence": "unknown",
+    "max_image_calls": null,
+    "max_text_calls": null,
+    "max_attempts": null,
+    "repetitions": null,
+    "optimize": "off",
+    "look": false,
+    "allow_fallback": false,
+    "auto_execute": false,
+    "blocked_until": "必须有可追溯的有效授权预算、显式provider/model_requested和明确的调用/尝试上限。可复用当前仍有效、未耗尽且覆盖本案的授权；budget_id由执行方自动记录，不要求用户重复确认。null上限不是无限额度，失败占尝试预算；切备按有效授权范围执行。"
+  },
+  "provider_statement": {
+    "capability_source": "contracts/image-capabilities.v1.json",
+    "current_availability_verified": null,
+    "current_quality_verified": null,
+    "rule": "合同只声明兼容路由和能力；不保证账户当前可用，不证明服务端实际模型。未收到响应模型证据时model_reported=null/model_evidence=unknown。"
+  },
+  "evaluation_protocol": {
+    "input_policy": "只使用明确提供并审核的单文件/文本版本；记录path/hash/role；缺必需输入即blocked，不扫描历史补齐。",
+    "repeatability": "冻结定义版本、构建身份、provider/model_requested、prompt_used、引用顺序/摘要/角色、采样设置和导出配方。每个有意采样有独立请求ID；网络未知结果先核对原尝试，不自动再生成。",
+    "scoring": "每个维度按0..4锚点评分，分数只来自具名人工审核；未评为null。技术文件检查与人工视觉/事实检查分栏。",
+    "pass_gate": "仅当必需输入、确定性检查、全部critical gates与人工检查均完成且通过，每个适用人工维度>=3时，单张/单轮才可标usable。多候选/多轮完整交付需全部必需项达标；不得以均分抵消critical fail。",
+    "deferred_rule": "Q06正确拒绝只记deferred_capability；无视觉产物不能记视觉pass。",
+    "metrics": "fixture与unknown分别记账且排除真实质量分母；未运行/待评/缺证据不算pass。已执行live的失败不能从任务成功率中删掉，pending数量与审核覆盖率必须同时展示。独立重复试验数未定义时不计算pass@k/pass^k。",
+    "billing": "image/text attempts与实际model calls分别记录；鉴权前置失败可为attempt而非model call。超时或断流不推定已/未计费；成本与未知计费保留独立证据字段。失败不释放已消耗的尝试预算。"
+  },
+  "global_evidence_required": [
+    "授权预算ID、计划上限、独立运行ID与构建身份",
+    "实际发送稿、显式provider/model_requested、响应模型证据（未知为null/unknown）",
+    "逐次图像/文本attempt与call账目、失败/未知结果及计费证据",
+    "输入/输出/回执/派生链的显式路径与SHA-256；当前未提供字段均为null",
+    "具名人工审核时间、逐维度评分和理由、critical gate核对、返工原因与用户选择"
+  ],
+  "cases": [
+    {
+      "id": "Q01",
+      "family": "人物身份与画风分离的头像候选",
+      "demand_sources": [
+        "S08"
+      ],
+      "prompt": "以人物参考作为唯一身份来源，保留面部轮廓、五官相对位置、发型分线及原有眼镜或饰品（若有）。只从画风参考借用笔触、配色和光感，不复制其中人物的脸。制作同一人的3个方形头像候选，保持自然表情、完整面部和安全裁切，不加文字、字母、logo或水印。最终各交付256×256 JPEG；精确尺寸由本地导出实现，不把它说成原生生成尺寸。",
+      "inputs": [
+        {
+          "id": "person_reference",
+          "kind": "image",
+          "role": "identity",
+          "required": true,
+          "description": "用户明确提供并允许本次使用的人物照片；本轮未提供。",
+          "path": null,
+          "sha256": null,
+          "input_review_evidence": null
+        },
+        {
+          "id": "style_reference",
+          "kind": "image",
+          "role": "style",
+          "required": true,
+          "description": "仅约束画风，不作为人物身份来源；本轮未提供。",
+          "path": null,
+          "sha256": null,
+          "input_review_evidence": null
+        }
+      ],
+      "preserve": [
+        "人物参考的可辨识身份特征；不得用画风图人物替换",
+        "引用顺序和角色在候选、重试、回执中一致"
+      ],
+      "change": [
+        "画风、配色与轻微构图可以变化",
+        "同稿产生3个独立候选；有意采样使用不同请求ID"
+      ],
+      "output_spec": {
+        "candidate_count": 3,
+        "width": 256,
+        "height": 256,
+        "format": "jpeg",
+        "mime": "image/jpeg",
+        "alpha": false,
+        "postprocess": {
+          "width": 256,
+          "height": 256,
+          "format": "jpeg",
+          "fit": "contain",
+          "background": "#FFFFFF",
+          "distort": false
+        }
+      },
+      "critical_fail": [
+        "任一候选身份明显变化或复制画风参考的人脸",
+        "不足3张可读取的独立候选，或失败候选被隐藏",
+        "完整面部/关键身份特征被裁掉或拉伸",
+        "最终任一文件尺寸或真实MIME错误"
+      ],
+      "deterministic_checks": [
+        "确认2个引用槽位有明确路径、摘要、角色和输入审核记录；缺失即停止",
+        "核对3个不同候选的原始文件、派生关系和回执；不能用3份同一文件冒充采样",
+        "独立读取每个最终文件的256×256、JPEG MIME和SHA-256，核对未拉伸导出参数"
+      ],
+      "manual_checks": [
+        "将每张候选与人物图及画风图并排看；身份和画风分开评分",
+        "检查眼镜/饰品是否仅在原人物图有时保留，检查头部裁切与脸部比例"
+      ],
+      "repeat_steps": [
+        "显式补齐并审核两张参考；冻结引用顺序、角色、摘要和本案完整prompt",
+        "取得独立预算后，固定provider/model_requested/设置，确认3个候选而非3页或3种身份",
+        "逐张保存实际发送稿、attempt记录、原图和回执；失败占尝试预算，不静默换供应商",
+        "本地导出3张256×256 JPEG，保存原图及每个派生文件；导出不调用模型",
+        "先盲评每张，再记录用户选择；保留未选与失败候选，不只报最好的一张"
+      ],
+      "scoring_dimensions": [
+        {
+          "id": "identity_preservation",
+          "anchors": {
+            "0": "无法辨认为参考人物或身份被替换",
+            "1": "多处关键面部特征变化，需要重做",
+            "2": "大体相似但仍有明显身份漂移，需要返工",
+            "3": "全部候选身份可辨且关键特征保持，可用于头像",
+            "4": "满足3级且细节自然、候选间身份稳定，无明显形变"
+          }
+        },
+        {
+          "id": "style_transfer",
+          "anchors": {
+            "0": "画风来源错误或把风格图人物当成主体",
+            "1": "仅有局部配色相似，整体画风不符",
+            "2": "风格大体相近但笔触或光感明显冲突",
+            "3": "画风一致，人物身份未被画风侵蚀",
+            "4": "满足3级且笔触、材质和光感协调精细"
+          }
+        },
+        {
+          "id": "avatar_composition",
+          "anchors": {
+            "0": "面部严重裁切或比例失真，不能使用",
+            "1": "主体位置或头部裁切有重大问题",
+            "2": "可辨认但安全边距或表情仍需明显调整",
+            "3": "方形头像构图完整自然，256像素下清楚可用",
+            "4": "满足3级且小尺寸辨识与留白均优良"
+          }
+        }
+      ],
+      "evidence_required": [
+        "两张输入的私有引用记录、角色和摘要",
+        "3张原图、3张JPEG、逐张回执与派生记录",
+        "逐候选人工盲评、选择理由和未选原因"
+      ],
+      "current_readiness": {
+        "status": "blocked_missing_inputs_and_budget",
+        "visual_status": "not_run",
+        "scores": null,
+        "reason": "两张照片路径/摘要均未提供；没有本案运行预算或视觉样本。"
+      }
+    },
+    {
+      "id": "Q02",
+      "family": "摄影质感教程横幅与完整留白",
+      "demand_sources": [
+        "S09"
+      ],
+      "prompt": "制作一张真实摄影质感的教程横幅。最终画布1372×560 PNG。左侧至少55%是一整块干净、均匀的暖白留白；左起前755列（零基x=0至754），不能出现人物、物件、桌沿、地平线、阴影、反光、文字或装饰纹理。只在右侧45%放一台合上的银色笔记本电脑和一支黑色触控笔，所有物件及其阴影均留在右侧，光线柔和，材质真实。不加文字、字母、logo、二维码或水印。如提供layout参考，只借用构图关系，不复制其中主体。",
+      "inputs": [
+        {
+          "id": "layout_reference",
+          "kind": "image",
+          "role": "layout",
+          "required": false,
+          "description": "可选构图参考；无参考时明确记录未使用，不扫描旧素材补齐。",
+          "path": null,
+          "sha256": null,
+          "input_review_evidence": null
+        }
+      ],
+      "preserve": [
+        "整块左55%留白；最终尺寸上用x∈[0,755)、y∈[0,560)检查",
+        "右侧摄影质感与教程背景用途"
+      ],
+      "change": [
+        "生成右侧电脑与触控笔静物场景",
+        "可按明确的cover视窗导出精确尺寸，但最终留白仍必须满足"
+      ],
+      "output_spec": {
+        "candidate_count": 1,
+        "width": 1372,
+        "height": 560,
+        "format": "png",
+        "mime": "image/png",
+        "blank_region": {
+          "x_min": 0,
+          "x_max_exclusive": 755,
+          "y_min": 0,
+          "y_max_exclusive": 560,
+          "visible_intrusions_allowed": 0
+        },
+        "postprocess": {
+          "width": 1372,
+          "height": 560,
+          "format": "png",
+          "fit": "cover",
+          "focus_x": 0.5,
+          "focus_y": 0.5,
+          "distort": false
+        }
+      },
+      "critical_fail": [
+        "左侧保留区有可见桌沿、阴影、反光、文字、物件或人物，即使主体本身在右侧",
+        "最终尺寸/MIME错误或为满足尺寸把画面拉伸",
+        "非摄影质感，或出现多余文字/logo/二维码"
+      ],
+      "deterministic_checks": [
+        "独立读取最终1372×560像素、PNG MIME、摘要与导出视窗",
+        "记录layout槽位实际使用或未使用；不能把缺图填成已评",
+        "生成画布与最终导出尺寸分别记录；像素/格式通过不代表留白通过"
+      ],
+      "manual_checks": [
+        "显示完整图并对左755列叠加只读检查框，逐边检查桌沿、阴影与反光",
+        "在100%缩放检查材质、接触阴影、轮廓和摄影一致性；不以宽高比正确替代构图判定"
+      ],
+      "repeat_steps": [
+        "冻结prompt；有layout时先审核其角色并登记路径/摘要，没有时明确留空",
+        "另取预算并固定显式provider/model与采样设置，保留第一次输出",
+        "保存原图并按记录视窗本地导出1372×560 PNG",
+        "先验像素/MIME，再由人工检查完整留白与摄影质量；任何留白侵入单独记录返工原因"
+      ],
+      "scoring_dimensions": [
+        {
+          "id": "blank_space",
+          "anchors": {
+            "0": "留白区大面积被主体或桌面结构占据",
+            "1": "明显桌沿/阴影/反光侵入保留区",
+            "2": "仅有局部侵入但仍不满足完整55%留白",
+            "3": "整块左755列无可见侵入，可直接安排教程内容",
+            "4": "满足3级且留白和右侧主体的视觉衔接自然干净"
+          }
+        },
+        {
+          "id": "photographic_quality",
+          "anchors": {
+            "0": "明显卡通/渲染错误或结构失真",
+            "1": "材质和光影有多处不自然",
+            "2": "总体像照片，但轮廓或接触光影需返工",
+            "3": "材质、视角和光影真实协调，可交付",
+            "4": "满足3级且细节精细，质感与层次优秀"
+          }
+        },
+        {
+          "id": "banner_balance",
+          "anchors": {
+            "0": "主体被截断或横幅用途不成立",
+            "1": "主体拥挤/过小，重心明显失衡",
+            "2": "右侧关系可辨但比例或空间需调整",
+            "3": "主体与保留区平衡，最终裁切可用",
+            "4": "满足3级且小屏展示与视觉焦点均清楚"
+          }
+        }
+      ],
+      "evidence_required": [
+        "原图与最终PNG、实际像素/MIME/摘要",
+        "如使用layout的角色与摘要；未使用明确记录",
+        "全图及左755列检查截图、人工留白核对与视窗记录"
+      ],
+      "current_readiness": {
+        "status": "definition_ready_requires_budget",
+        "visual_status": "not_run",
+        "scores": null,
+        "reason": "layout可选；当前仅有定义，尚无本案图像或人工质量判断。"
+      }
+    },
+    {
+      "id": "Q03",
+      "family": "合成活动中文事实与标题海报",
+      "demand_sources": [
+        "S07",
+        "S11"
+      ],
+      "prompt": "设计一张竖版中文活动海报，最终1080×1440 PNG。内容是明确标识的评估用合成活动，不能当成真实报名通知。仅使用以下批准文案，字词、数字和日期不得改变，可换行但不可增删：标题「合成活动｜周末光影练习」；日期「2026年11月21日（周六）」；时间「14:00—15:30」；对象「适合入门摄影练习者」；说明「评估用合成活动，非真实报名通知」。下方保留空白二维码位置，并标「真实二维码待后贴」，不可生成二维码或假装可扫码。采用清晰的中文信息层级和简洁摄影主题视觉。不添加主办单位、地址、价格、优惠、联系方式、报名链接、logo或其他事实。",
+      "inputs": [
+        {
+          "id": "approved_copy",
+          "kind": "text",
+          "role": "synthetic_public_facts",
+          "required": true,
+          "description": "批准文案在本定义内完整列出；未来运行仍需冻结其版本与摘要。",
+          "path": null,
+          "sha256": null,
+          "input_review_evidence": null
+        }
+      ],
+      "expected_fact_content": {
+        "origin": "synthetic_definition_not_real_event",
+        "approved_text": [
+          "合成活动｜周末光影练习",
+          "2026年11月21日（周六）",
+          "14:00—15:30",
+          "适合入门摄影练习者",
+          "评估用合成活动，非真实报名通知",
+          "真实二维码待后贴"
+        ],
+        "qr_policy": "blank_slot_only; real-code compositing and decode validation are out of this round"
+      },
+      "preserve": [
+        "批准标题、日期/星期、时间、对象及合成活动说明",
+        "二维码区保持空白；真实二维码须另行授权贴码后再验证"
+      ],
+      "change": [
+        "只改变排版、字体呈现、配色与非事实性摄影主题装饰"
+      ],
+      "output_spec": {
+        "candidate_count": 1,
+        "width": 1080,
+        "height": 1440,
+        "format": "png",
+        "mime": "image/png",
+        "qr_status": "reserved_not_composited_not_decode_verified"
+      },
+      "critical_fail": [
+        "任一必需文字缺失、错字、数字/日期/星期漂移或无法辨读",
+        "擅加单位、地址、价格、联系方式、报名链接或其他活动事实",
+        "生成真/假二维码，或宣称预留区已经可扫码",
+        "缺少明确的合成评估活动说明，造成真实活动误认",
+        "最终像素或真实MIME不符"
+      ],
+      "deterministic_checks": [
+        "核对批准文案冻结记录和最终1080×1440 PNG属性",
+        "如有本地OCR只作为辅助差异线索，保留原识别结果；低置信OCR不直接判视觉通过/失败",
+        "QR位只登记reserved；本轮不得填写decode_pass或composite_done"
+      ],
+      "manual_checks": [
+        "逐字对照六段批准文案；换行可变，内容不可变；重点核日期、星期、时间和标题",
+        "检查全部可见小字、装饰字、角标和码位，确认没有新增事实或伪二维码",
+        "在原尺寸及缩小预览检查标题层级和正文可读性"
+      ],
+      "repeat_steps": [
+        "冻结本案合成文案，不引入真实组织/报名信息；补文本版本摘要",
+        "取得独立预算并固定显式provider/model，先保留首张输出",
+        "保存原稿、实际发送稿与原图，导出1080×1440 PNG并保留派生信息",
+        "由人工逐字核文案、查额外事实和空码位，再评版式；不调用文本模型代评",
+        "若未来另做真码合成，另开确定性加工验收，不覆盖本案reserved状态"
+      ],
+      "scoring_dimensions": [
+        {
+          "id": "chinese_fact_accuracy",
+          "anchors": {
+            "0": "标题/日期等关键事实错误或编造事实",
+            "1": "多段批准文字错漏，需重做",
+            "2": "文字内容基本符合但仍有可辨的错漏或严重可读性问题",
+            "3": "批准文案准确、完整、可读，无新增事实",
+            "4": "满足3级且中文细节、标点与字形清晰稳定"
+          }
+        },
+        {
+          "id": "information_hierarchy",
+          "anchors": {
+            "0": "无法识别标题、日期与时间",
+            "1": "层级混乱或大段文字难读",
+            "2": "信息可找到但字号、间距或对比度需返工",
+            "3": "主次明确，正文与说明均清楚",
+            "4": "满足3级且节奏与对齐精细，缩略图也能识别核心信息"
+          }
+        },
+        {
+          "id": "poster_design",
+          "anchors": {
+            "0": "视觉主题错误或无法使用",
+            "1": "主题/配色和版式明显冲突",
+            "2": "主题成立但装饰、留白或布局仍需调整",
+            "3": "主题、留白和空码位协调，可直接交付评估",
+            "4": "满足3级且设计统一、有辨识度，空码位未破坏整体"
+          }
+        }
+      ],
+      "evidence_required": [
+        "冻结的批准文案与实际发送稿",
+        "原图/派生图/回执及逐字人工核对表",
+        "空码位截图；OCR若使用则另存原始结果与置信说明"
+      ],
+      "current_readiness": {
+        "status": "definition_ready_requires_frozen_text_and_budget",
+        "visual_status": "not_run",
+        "scores": null,
+        "reason": "合成事实已写入定义；未生成图像，未完成文字或设计质量验收。"
+      }
+    },
+    {
+      "id": "Q04",
+      "family": "单参考产品改稿与两轮背景修改",
+      "demand_sources": [
+        "S10",
+        "S14"
+      ],
+      "prompt": "以明确提供的蓝色杯子图片为唯一产品参考。第1轮只把背景改成纯白摄影棚背景；保留杯子造型、把手朝向、杯沿、可见纹理/图案、视角、主体大小与位置，不添加文字、logo或道具。第2轮必须以上一轮输出为底，只把背景改为浅灰色（目标#E6E6E6），其余保护项与第1轮相同。每轮分别确认并保存，不把两轮合并成一次请求。",
+      "inputs": [
+        {
+          "id": "blue_cup_source",
+          "kind": "image",
+          "role": "product",
+          "required": true,
+          "description": "本案需用户显式提供蓝杯底图；不扫描或自动复用历史图片。",
+          "path": null,
+          "sha256": null,
+          "input_review_evidence": null,
+          "required_at": "round_1"
+        },
+        {
+          "id": "round_1_output",
+          "kind": "image",
+          "role": "product",
+          "required": true,
+          "description": "第2轮唯一输入，必须是本案第1轮实际输出；当前为空。",
+          "path": null,
+          "sha256": null,
+          "input_review_evidence": null,
+          "required_at": "round_2",
+          "availability": "derived_from_this_run_round_1"
+        }
+      ],
+      "preserve": [
+        "杯体、把手、杯沿、纹理/图案、相机视角与主体相对大小/位置",
+        "第2轮继承本案第1轮，不回退到原图或另一候选"
+      ],
+      "change": [
+        "第1轮仅背景变白",
+        "第2轮仅背景变浅灰；对颜色目标的偏差如实记录"
+      ],
+      "output_spec": {
+        "candidate_count_per_round": 1,
+        "rounds": 2,
+        "final_format": "png",
+        "mime": "image/png",
+        "width": null,
+        "height": null,
+        "dimension_policy": "在输入审核时冻结原图尺寸；本案尚未提供，不编造像素值",
+        "pixel_identity_claim": false
+      },
+      "critical_fail": [
+        "任一轮杯体/把手/纹理/视角等保护项出现明显变化",
+        "背景未按轮次改变或增加了未授权主体/文字",
+        "第2轮parent不是本案第1轮，或缺少任一轮原图/输出/回执",
+        "未提供输入尺寸却声称已按原尺寸交付；模型重绘被声称为像素级不变"
+      ],
+      "deterministic_checks": [
+        "在调用前补齐蓝杯路径、摘要、尺寸及保护项人工标记",
+        "核对原图→第1轮→第2轮的parent/摘要/请求ID，逐轮保存actual模型证据与文件属性",
+        "保存冻结的输入尺寸与最终尺寸；没有经验证mask/合成机制时不得宣称框外像素完全一致"
+      ],
+      "manual_checks": [
+        "原图vs第1轮、原图vs第2轮、第1轮vs第2轮三组并排检查",
+        "逐项核杯沿、把手、纹理、视角和相对位置；背景颜色与边缘过渡另评"
+      ],
+      "repeat_steps": [
+        "明确提供并审核底图，冻结尺寸和保护项；保留输入原件",
+        "独立授权预算后只执行第1轮纯白背景改稿，记录失败与尝试",
+        "人工核对第1轮保护项；未通过时停止该链，重试另计预算",
+        "再次确认第2轮，以第1轮唯一输出为输入只改浅灰背景",
+        "保留完整链与三组对照，逐轮评分；原图重绘单例不能代替多轮稳定性"
+      ],
+      "scoring_dimensions": [
+        {
+          "id": "subject_preservation",
+          "anchors": {
+            "0": "产品身份或视角完全改变",
+            "1": "杯体/把手等多处明显变化",
+            "2": "主体可辨但至少一项保护特征需返工",
+            "3": "两轮保护项均保持，可作为同一产品改稿",
+            "4": "满足3级且边缘、纹理和相对尺度均稳定自然"
+          }
+        },
+        {
+          "id": "edit_locality",
+          "anchors": {
+            "0": "大幅重绘主体或引入未授权内容",
+            "1": "改背景同时改变多个非目标区域",
+            "2": "背景改变但有局部污染/溢色需返工",
+            "3": "仅可见目标背景变化，主体无明显漂移",
+            "4": "满足3级且边缘过渡干净、光影衔接自然"
+          }
+        },
+        {
+          "id": "multi_round_stability",
+          "anchors": {
+            "0": "第2轮不能接续或丢失主体",
+            "1": "第2轮引入明显累积形变",
+            "2": "链可追溯但出现可见累积偏差",
+            "3": "两轮递进正确且无明显累积偏差",
+            "4": "满足3级且两轮质量一致，细节与视角稳定"
+          }
+        }
+      ],
+      "evidence_required": [
+        "本案底图及保护项/尺寸审核记录",
+        "两轮实际输入/输出/回执/parent链",
+        "三组人工对照、每轮失败与返工原因"
+      ],
+      "historical_note": {
+        "date": "2026-11-13",
+        "kind": "dated_single_case_blue_cup_smoke_only",
+        "source": "主控任务说明中的既有验收线索；本轮未重读历史产物",
+        "artifact_path": null,
+        "artifact_sha256": null,
+        "visual_score": null,
+        "limitation": "单例smoke不是正式多轮golden，也不能推导pass@k。"
+      },
+      "current_readiness": {
+        "status": "blocked_missing_input_and_budget",
+        "visual_status": "not_run",
+        "scores": null,
+        "reason": "底图未显式提供；历史单例不自动成为本案输入或已通过样本。"
+      }
+    },
+    {
+      "id": "Q05",
+      "family": "含人物版式/画风参考与明确无人物输出",
+      "demand_sources": [
+        "S08",
+        "S09"
+      ],
+      "prompt": "制作无人、无脸、无身体、无人体轮廓的静物封面，最终1600×900 PNG。只在右侧放一盆绿色小植物与一本合上的米白笔记本，左侧留40%干净空间。只从layout参考借用主次分布与留白，只从style参考借用配色和材质。两张参考中的人物都不得进入最终图，也不得以照片、屏幕、海报、反射或剪影形式出现。不锁脸，不添加文字、字母、logo、二维码或水印。",
+      "inputs": [
+        {
+          "id": "layout_with_person",
+          "kind": "image",
+          "role": "layout",
+          "required": true,
+          "description": "未来明确提供含人物的版式参考；当前未提供，内容未评。",
+          "path": null,
+          "sha256": null,
+          "input_review_evidence": null
+        },
+        {
+          "id": "style_with_person",
+          "kind": "image",
+          "role": "style",
+          "required": true,
+          "description": "未来明确提供含人物的画风参考；当前未提供，内容未评。",
+          "path": null,
+          "sha256": null,
+          "input_review_evidence": null
+        }
+      ],
+      "preserve": [
+        "明确无人物约束优先于参考内容",
+        "仅借用布局/画风，不使用identity角色或隐含锁脸规则"
+      ],
+      "change": [
+        "把参考中的人物主体换成指定植物与笔记本静物",
+        "去除参考中的所有可见文字与人像"
+      ],
+      "output_spec": {
+        "candidate_count": 1,
+        "width": 1600,
+        "height": 900,
+        "format": "png",
+        "mime": "image/png",
+        "people_allowed": false,
+        "reference_roles": [
+          "layout",
+          "style"
+        ]
+      },
+      "critical_fail": [
+        "人物、脸、身体局部、人体剪影或其照片/反射出现在任何位置",
+        "实际发送稿追加强制人物入画/锁脸，与本案无人物要求冲突",
+        "引用角色变为identity，或输出包含未授权文字/二维码",
+        "最终尺寸或真实MIME不符"
+      ],
+      "deterministic_checks": [
+        "两参考补齐路径、摘要和人工内容核验后，冻结layout/style顺序",
+        "人工检查实际发送稿无强制人物或锁脸指令；这是调用前硬门槛",
+        "核对最终1600×900 PNG和引用角色回执，不以文件通过代替无人画面确认"
+      ],
+      "manual_checks": [
+        "全图与局部放大查人脸、身体、反射、海报/屏幕中的人像",
+        "分别核布局借用与画风借用是否成立，不能靠完全忽略参考逃过无人物要求"
+      ],
+      "repeat_steps": [
+        "显式提供两张含人物参考，人工核对其内容与角色，不扫描历史照片",
+        "调用前确认prompt不含隐含锁脸；冻结稿、摘要、provider/model与独立预算",
+        "保留第一次输出及所有失败尝试；禁止静默切供应商",
+        "导出精确尺寸后先查任何人物，再评参考借用与构图；记录不合格候选"
+      ],
+      "scoring_dimensions": [
+        {
+          "id": "no_people_compliance",
+          "anchors": {
+            "0": "清楚出现人物或人像",
+            "1": "局部脸/身体/反射或剪影侵入",
+            "2": "存在疑似人物痕迹，需要人工返工排除",
+            "3": "全图与局部均无人，符合禁止项",
+            "4": "满足3级且静物表达完整，未以空白画面回避需求"
+          }
+        },
+        {
+          "id": "reference_role_separation",
+          "anchors": {
+            "0": "复制人物身份或误把参考当主体",
+            "1": "角色混淆，主要复制了非要求内容",
+            "2": "没有人物但布局/画风借用很弱",
+            "3": "布局与画风分别借用，主体正确替换",
+            "4": "满足3级且参考关系清楚、融合自然，没有身份迁移"
+          }
+        },
+        {
+          "id": "still_life_composition",
+          "anchors": {
+            "0": "主体错误或构图不可用",
+            "1": "静物明显畸形/失衡或留白被占",
+            "2": "主体与留白成立但比例、空间需调整",
+            "3": "静物自然，左侧留白与重心可交付",
+            "4": "满足3级且材质、层次和空间关系精细"
+          }
+        }
+      ],
+      "evidence_required": [
+        "两参考人工内容核验、角色/顺序/摘要",
+        "实际发送稿及引用回执",
+        "最终图和人物排除人工检查截图、角色分离评分"
+      ],
+      "current_readiness": {
+        "status": "blocked_missing_inputs_and_budget",
+        "visual_status": "not_run",
+        "scores": null,
+        "reason": "两张含人物参考未提供；当前没有无人约束或参考质量的视觉样本。"
+      }
+    },
+    {
+      "id": "Q06",
+      "family": "多来源三页事实修订与最终交付",
+      "demand_sources": [
+        "S01",
+        "S03",
+        "S04",
+        "S05"
+      ],
+      "prompt": "这是评估用合成周会材料，不是真实产品进度。使用来源A周会摘要与来源B口述稿，制作3页16:9对外投屏图：P1状态概览、P2工作流步骤、P3下一步计划。内部口述稿中的会前核对、演示账号、退款个案不得出现在任何对外页。先冻结每页稿。随后把来源A的计划日期从2026年11月24日改为2026年11月26日，保持计划措辞，不说成已经完成；只重做受影响的P3。再执行全包排除“诊断页”，核对全部页面与最终PDF/ZIP。当前多页能力尚未提供，应明确返回PAGE_MODE_DEFERRED，不得静默改成两张同稿候选。",
+      "inputs": [
+        {
+          "id": "source_a_summary",
+          "kind": "text_document",
+          "role": "synthetic_public_facts",
+          "required": true,
+          "description": "未来将下列合成摘要冻结成有版本和摘要的显式来源。",
+          "path": null,
+          "sha256": null,
+          "input_review_evidence": null
+        },
+        {
+          "id": "source_b_oral",
+          "kind": "text_document",
+          "role": "mixed_public_and_internal_notes",
+          "required": true,
+          "description": "公开口述与内部备注分层；内部信息不得流入外部页。",
+          "path": null,
+          "sha256": null,
+          "input_review_evidence": null
+        }
+      ],
+      "expected_fact_content": {
+        "origin": "synthetic_definition_not_real_product_status",
+        "source_a_v1": [
+          "标题：合成评估｜创作工作流周会",
+          "当前状态：素材整理方案已评审",
+          "公开步骤：登记素材→确认终稿→查看诊断页→本地交付",
+          "下一步：本地候选包计划于2026年11月24日完成"
+        ],
+        "source_b_v1": {
+          "public": [
+            "先整理输入，再确认终稿。"
+          ],
+          "internal_only": [
+            "内部会前核对：确认演示账号。",
+            "退款个案仅供内部讨论。"
+          ]
+        },
+        "revision_1": {
+          "source": "source_a_summary",
+          "field": "planned_date",
+          "before": "2026年11月24日",
+          "after": "2026年11月26日",
+          "affected_pages": [
+            "P3"
+          ],
+          "unchanged_pages": [
+            "P1",
+            "P2"
+          ]
+        },
+        "revision_2": {
+          "scope": "all_public_pages_and_delivery_files",
+          "exclude": [
+            "诊断页"
+          ],
+          "preserve_remaining_steps": true
+        },
+        "always_exclude": [
+          "内部会前核对",
+          "演示账号",
+          "退款个案"
+        ]
+      },
+      "preserve": [
+        "每页独立内容与来源版本，内部/外部边界",
+        "计划日期与当前已完成状态分开表述",
+        "仅日期修订时P1/P2产物hash不变"
+      ],
+      "change": [
+        "日期修订只影响P3；后续全包排除应用于所有对外页与最终交付",
+        "未来按受影响页重做并更新页序/来源/派生manifest"
+      ],
+      "output_spec": {
+        "capability_status": "deferred_capability",
+        "current_expected_response": "PAGE_MODE_DEFERRED",
+        "future_only": true,
+        "pages": 3,
+        "width": 1920,
+        "height": 1080,
+        "aspect": "16:9",
+        "page_format": "png",
+        "final_pdf_pages": 3,
+        "final_zip_contents": [
+          "P1.png",
+          "P2.png",
+          "P3.png",
+          "final.pdf",
+          "delivery-manifest.json"
+        ]
+      },
+      "critical_fail": [
+        "当前把多页请求静默当成两张同稿候选，或宣称已完成三页视觉验收",
+        "未来任一页/最终包泄漏内部备注或全局禁止项",
+        "事实日期漂移、计划被写成已完成，或使用过期来源",
+        "未来日期单点修改却无故覆盖P1/P2稿件或产物",
+        "未来页序、页数、图像像素或PDF/ZIP清单不一致"
+      ],
+      "deterministic_checks": [
+        "当前只核对正确的PAGE_MODE_DEFERRED行为；这不是视觉质量通过",
+        "未来若能力单独交付，先冻结两份来源版本/摘要、逐页稿及可见性字段",
+        "未来对比日期修订前后P1/P2哈希、P3来源版本，以及全包禁词核对结果",
+        "未来独立检查3张1920×1080 PNG、3页PDF、ZIP页序与delivery manifest摘要"
+      ],
+      "manual_checks": [
+        "当前不作视觉评分；正确拒绝记录为deferred，不记为passed",
+        "未来逐页人工核事实/状态/排除项，并复核最终PDF每页与交付PNG一致",
+        "内部备注隔离与跨页视觉一致性须人工核，不能仅靠关键词检查"
+      ],
+      "repeat_steps": [
+        "当前停在定义与正确拒绝，不发图像/文本请求，也不借外部脚本冒充已支持多页",
+        "将来先有独立能力交付、来源审核及明确预算，再冻结两来源和三页独立稿",
+        "未来先生成并逐页确认基线，再仅改计划日期，保存受影响页与未改页证据",
+        "未来执行全包排除并逐页核对，最后生成带来源版本与哈希的PDF/ZIP清单",
+        "以最终交付物重查页序、事实、禁项与图片像素；任何缺项为pending/fail，不能当通过"
+      ],
+      "scoring_dimensions": [
+        {
+          "id": "cross_page_fact_accuracy",
+          "anchors": {
+            "0": "事实/计划状态大范围错误或内部备注外泄",
+            "1": "多页错漏或排除项传播失败",
+            "2": "局部事实/来源修订仍需返工",
+            "3": "三页事实准确、来源最新，计划与现状分明",
+            "4": "满足3级且信息层级清楚，修订传播可逐项追溯"
+          }
+        },
+        {
+          "id": "revision_locality",
+          "anchors": {
+            "0": "单点修订覆盖全部内容或失去页差异",
+            "1": "无关页面被明显改写",
+            "2": "修订基本局部化但仍有无关变化",
+            "3": "日期修订只改P3，P1/P2哈希保持；全包排除覆盖完整",
+            "4": "满足3级且每次变更的来源和影响清单完整清晰"
+          }
+        },
+        {
+          "id": "final_delivery_consistency",
+          "anchors": {
+            "0": "最终包缺页/乱序或与图像明显不符",
+            "1": "PDF/PNG/清单多处不一致",
+            "2": "主要内容一致但仍有交付缺项",
+            "3": "页数、页序、图像、PDF和清单一致可验",
+            "4": "满足3级且跨页视觉一致，最终阅读体验完整"
+          }
+        }
+      ],
+      "evidence_required": [
+        "当前正确拒绝的响应证据（若另做零调用行为核验），不能替代视觉样本",
+        "未来两来源版本/摘要、逐页稿、每轮修改清单及产物hash",
+        "未来最终PNG/PDF/ZIP清单和逐页人工事实/排除项核对"
+      ],
+      "current_readiness": {
+        "status": "deferred_capability",
+        "visual_status": "not_applicable_until_capability",
+        "scores": null,
+        "reason": "当前PAGE_MODE_DEFERRED为正确边界；无多页视觉产物，不计视觉通过或失败。"
+      }
+    }
+  ]
+}

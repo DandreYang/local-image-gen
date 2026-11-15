@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -11,6 +12,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "studio"))
 
 import server as studio_server  # noqa: E402
+
+
+NATIVE_SELECTION_CONTEXT = {
+    "model_display_name": "GPT Image 2.6（Codex 原生默认）",
+    "model_selection": "provider_default",
+    "model_wire": "gpt-image-2",
+    "image_family": "gpt-image-2.6",
+    "image_family_evidence": "official_announcement",
+    "model_transport": "codex_images",
+}
 
 
 class StudioServerLaunchTests(unittest.TestCase):
@@ -43,7 +54,7 @@ class StudioServerLaunchTests(unittest.TestCase):
         remote_cli.assert_not_called()
         self.assertTrue(payload["success"])
         self.assertEqual(payload["mode"], "edit")
-        self.assertEqual(payload["draft"], "原终稿\n修改要求：\n1. 字再大一点")
+        self.assertEqual(payload["draft"], "原终稿 参考图 1：按画面描述使用参考，不自动将参考人物带入画面。\n修改要求：\n1. 字再大一点")
         self.assertEqual(payload["requirements"], ["字再大一点"])
         self.assertEqual(payload["preflight"], "local")
 
@@ -179,6 +190,9 @@ class StudioServerLaunchTests(unittest.TestCase):
             def serve_forever(self):
                 return None
 
+            def server_close(self):
+                pass
+
         def fake_open(url):
             opened.append(url)
 
@@ -216,14 +230,14 @@ class StudioServerLaunchTests(unittest.TestCase):
             nested = root / "repositories" / "local-image-gen"
             nested.mkdir(parents=True)
             with patch.object(studio_server.Path, "cwd", return_value=nested), patch.dict(
-                os.environ, {"LOCAL_IMAGE_GEN_OUTPUTS": str(root / "blobs"), "LOCAL_IMAGE_GEN_STUDIO_FIXTURE": ""}
+                os.environ, {"LOCAL_IMAGE_GEN_OUTPUTS": str(root / "blobs"), "LOCAL_IMAGE_GEN_STUDIO_OUTPUTS": "", "LOCAL_IMAGE_GEN_STUDIO_FIXTURE": ""}
             ):
                 resolved = studio_server.resolve_outputs_root()
                 self.assertEqual(resolved.resolve(), (root / "blobs").resolve())
                 # Explicit store override: a pure sink, the workspace link is never created.
                 self.assertFalse((root / "outputs").exists())
             with patch.object(studio_server.Path, "cwd", return_value=nested), patch.dict(
-                os.environ, {"LOCAL_IMAGE_GEN_OUTPUTS": "", "LOCAL_IMAGE_GEN_STUDIO_FIXTURE": "", "LOCAL_IMAGE_GEN_HOME": str(root / "share")}
+                os.environ, {"LOCAL_IMAGE_GEN_OUTPUTS": "", "LOCAL_IMAGE_GEN_STUDIO_OUTPUTS": "", "LOCAL_IMAGE_GEN_STUDIO_FIXTURE": "", "LOCAL_IMAGE_GEN_HOME": str(root / "share")}
             ), patch.object(studio_server.cli, "default_outputs_home", return_value=root / "home-store"):
                 linked = studio_server.resolve_outputs_root()
                 self.assertEqual(linked, root.resolve() / "outputs")
@@ -263,9 +277,12 @@ class StudioServerLaunchTests(unittest.TestCase):
 
     def test_doctor_payload_reports_authoritative_fixture_mode(self) -> None:
         with patch.dict(os.environ, {"LOCAL_IMAGE_GEN_STUDIO_FIXTURE": "1"}), patch.object(
-            studio_server, "run_cli", return_value={"success": True, "providers": []}
-        ), patch.object(studio_server, "BIND_HOST", "0.0.0.0"):
+            studio_server, "run_cli", side_effect=AssertionError("fixture must not probe accounts")
+        ), patch.object(studio_server.cli, "env_search_files", side_effect=AssertionError("no dotenv")), patch.object(studio_server, "BIND_HOST", "0.0.0.0"):
             payload = studio_server.studio_doctor_payload()
+            self.assertEqual(studio_server.current_studio_providers(), [])
+        self.assertEqual(payload["providers"], [])
+        self.assertTrue(payload["fixture"])
         self.assertTrue(payload["studio_runtime"]["fixture"])
         self.assertEqual(payload["studio_runtime"]["bind_host"], "0.0.0.0")
 
@@ -275,6 +292,205 @@ class StudioServerLaunchTests(unittest.TestCase):
         ):
             payload = studio_server.studio_doctor_payload()
         self.assertFalse(payload["studio_runtime"]["fixture"])
+
+    def test_defaults_match_cli_and_model_menu(self) -> None:
+        providers = [
+            {"provider": "grok", "subscription": True},
+            {"provider": "codex", "subscription": True},
+        ]
+        rows = studio_server.annotate_studio_providers(providers)
+        self.assertEqual(rows[0]["provider"], "codex")
+        self.assertEqual(studio_server.resolve_studio_provider("auto", providers), "codex")
+        self.assertEqual(studio_server.resolve_studio_provider("grok", providers), "grok")
+        models = studio_server.studio_models_payload()["models"]
+        self.assertEqual((models[0]["provider"], models[0]["model"]), ("codex", "codex-native-default"))
+        self.assertEqual(models[0]["display_name"], NATIVE_SELECTION_CONTEXT["model_display_name"])
+        self.assertFalse(models[0]["can_pin_model"])
+        self.assertTrue(any(row["provider"] == "codex" and row["model"] == "gpt-image-2" for row in models))
+        self.assertFalse(any(row["model"] in {"gpt-image-1", "grok-imagine-image-quality"} for row in models))
+        self.assertEqual({row["provider"] for row in models if row["model"] == "gemini-nano-banana-2.1"}, {"gemini"})
+
+    def test_brief_jobs_include_native_selection_context_without_model_evidence(self) -> None:
+        providers = [{"provider": "codex", "subscription": True, "default_model": "codex-native-default"}]
+        handler = studio_server.Handler.__new__(studio_server.Handler)
+        handler.path = "/api/brief"
+        handler.headers = {"Host": "localhost"}
+        with patch.dict(os.environ, {"LOCAL_IMAGE_GEN_STUDIO_FIXTURE": ""}), patch.object(
+            studio_server, "current_studio_providers", return_value=providers
+        ), patch.object(studio_server, "load_project", return_value=None), patch.object(
+            handler, "_guard", return_value=True
+        ), patch.object(handler, "_read_json", return_value={"prompt": "synthetic", "provider": "auto"}), patch.object(
+            handler, "_send"
+        ) as send:
+            handler.do_POST()
+        self.assertEqual(send.call_args.args[0], 200)
+        payload = json.loads(send.call_args.args[1])
+        self.assertTrue(payload["success"])
+        self.assertTrue(payload["jobs"])
+        for job in payload["jobs"]:
+            self.assertEqual(job["provider"], "codex")
+            self.assertEqual(job["model"], "codex-native-default")
+            self.assertEqual({key: job[key] for key in NATIVE_SELECTION_CONTEXT}, NATIVE_SELECTION_CONTEXT)
+            self.assertIsNone(job.get("model_reported"))
+
+    def test_confirmation_recomputes_selection_context_for_the_current_route(self) -> None:
+        providers = [
+            {"provider": "codex", "subscription": True, "default_model": "codex-native-default"},
+            {"provider": "openai", "api_key": True, "default_model": "gpt-image-2"},
+        ]
+        native_job = {"provider": "auto", "model": "codex-native-default", "aspect": "1:1", "prompt": "synthetic"}
+        with patch.dict(os.environ, {"LOCAL_IMAGE_GEN_STUDIO_FIXTURE": ""}), patch.object(
+            studio_server, "current_studio_providers", return_value=providers
+        ):
+            native = studio_server.normalize_studio_jobs([{**native_job, "image_family": "stale"}])[0]
+            self.assertEqual(native["provider"], "codex")
+            self.assertEqual({key: native[key] for key in NATIVE_SELECTION_CONTEXT}, NATIVE_SELECTION_CONTEXT)
+            for provider in ("codex", "openai"):
+                with self.subTest(provider=provider):
+                    legacy = studio_server.normalize_studio_jobs([{
+                        **native, "provider": provider, "model": "gpt-image-2"
+                    }])[0]
+                    self.assertEqual(legacy["provider"], provider)
+                    self.assertEqual(legacy["model"], "gpt-image-2")
+                    self.assertTrue(all(legacy[key] is None for key in NATIVE_SELECTION_CONTEXT))
+
+    def test_batch_selection_context_survives_disk_reload_and_public_response(self) -> None:
+        batch_id = "abcdef012345"
+        result = {"success": True, "model_reported": None, "model_evidence": "unknown"}
+        record = {
+            "id": batch_id,
+            "mode": "single",
+            "status": "done",
+            "jobs": [{
+                "id": "native-job", "status": "done", "provider": "codex",
+                "model": "codex-native-default", "result": result,
+                **NATIVE_SELECTION_CONTEXT,
+            }],
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            studio_server, "BATCH_DIR", Path(tmp) / ".batches"
+        ), patch.object(studio_server, "_BATCHES", {}), patch.object(
+            studio_server, "_REQUEST_INDEX", {}
+        ), patch.object(studio_server, "_BATCHES_LOADED", False):
+            studio_server.persist_batch(record)
+            saved = json.loads((studio_server.BATCH_DIR / f"{batch_id}.json").read_text(encoding="utf-8"))
+            self.assertEqual({key: saved["jobs"][0][key] for key in NATIVE_SELECTION_CONTEXT}, NATIVE_SELECTION_CONTEXT)
+            self.assertEqual(studio_server._BATCHES, {})
+            public = studio_server.get_batch(batch_id)
+            self.assertEqual({key: studio_server._BATCHES[batch_id]["jobs"][0][key] for key in NATIVE_SELECTION_CONTEXT}, NATIVE_SELECTION_CONTEXT)
+            self.assertEqual({key: public["jobs"][0][key] for key in NATIVE_SELECTION_CONTEXT}, NATIVE_SELECTION_CONTEXT)
+            self.assertIsNone(public["results"][0]["model_reported"])
+            self.assertEqual(public["results"][0]["model_evidence"], "unknown")
+
+    def test_native_confirmation_keeps_studio_four_reference_boundary(self) -> None:
+        providers = [{"provider": "codex", "subscription": True, "default_model": "codex-native-default"}]
+        job = {"provider": "codex", "model": "codex-native-default", "aspect": "1:1", "prompt": "synthetic", "images": ["synthetic.png"] * 4}
+        with patch.dict(os.environ, {"LOCAL_IMAGE_GEN_STUDIO_FIXTURE": ""}), patch.object(
+            studio_server, "current_studio_providers", return_value=providers
+        ), patch.object(studio_server, "reference_image_path"):
+            rows = studio_server.normalize_studio_jobs([job])
+            self.assertEqual(len(rows[0]["images"]), 4)
+            self.assertEqual(studio_server._load_image_contract().provider_capability("codex", "codex-native-default")["max_reference_images"], 5)
+            with self.assertRaisesRegex(ValueError, "最多可带 4"):
+                studio_server.normalize_studio_jobs([{**job, "images": job["images"] + ["synthetic.png"]}])
+            with self.assertRaisesRegex(ValueError, "含系列前一张"):
+                studio_server.normalize_studio_jobs([job, {**job, "chain_prev": True}], mode="series")
+
+    def test_native_selection_context_round_trips_through_cropped_and_original_receipts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = root / "images" / "native.png"
+            cropped = original.with_name("native-16x9.png")
+            original.parent.mkdir(parents=True)
+            for path in (original, cropped):
+                path.write_bytes(studio_server.fixture_png_bytes())
+            with patch.object(studio_server, "OUTPUTS", root):
+                result = studio_server.stamp_job_meta(
+                    {"success": True, "provider": "codex", "model": "codex-native-default", "model_reported": None, "model_evidence": "unknown", "image": str(cropped), "cropped_from": str(original)},
+                    {"provider": "codex", "model": "codex-native-default"},
+                    "synthetic",
+                )
+                studio_server.persist_result_receipts(result)
+                for path in (original, cropped):
+                    with self.subTest(path=path.name):
+                        receipt = studio_server.load_receipt(path)
+                        self.assertEqual({key: receipt[key] for key in NATIVE_SELECTION_CONTEXT}, NATIVE_SELECTION_CONTEXT)
+                        item = studio_server.media_item(path)
+                        self.assertEqual({key: item[key] for key in NATIVE_SELECTION_CONTEXT}, NATIVE_SELECTION_CONTEXT)
+                        self.assertEqual(item["model_requested"], "codex-native-default")
+                        self.assertIsNone(item["model_reported"])
+                        self.assertEqual(item["model_evidence"], "unknown")
+
+    def test_legacy_result_and_explicit_null_receipt_clear_native_selection_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = root / "images" / "native.png"
+            cropped = original.with_name("native-16x9.png")
+            original.parent.mkdir(parents=True)
+            for path in (original, cropped):
+                path.write_bytes(studio_server.fixture_png_bytes())
+            with patch.object(studio_server, "OUTPUTS", root):
+                native = {"provider": "codex", "model_requested": "codex-native-default", **NATIVE_SELECTION_CONTEXT}
+                for path in (original, cropped):
+                    studio_server.write_media_receipt(path, native)
+                legacy = studio_server.stamp_job_meta(
+                    {**native, "success": True, "provider": "openai", "model": "gpt-image-2", "model_reported": None, "model_evidence": "unknown"},
+                    {"provider": "openai", "model": "gpt-image-2", **NATIVE_SELECTION_CONTEXT},
+                    "synthetic",
+                )
+                self.assertTrue(all(legacy[key] is None for key in NATIVE_SELECTION_CONTEXT))
+                studio_server.write_media_receipt(cropped, legacy)
+                # The cropped receipt must override its native parent's context.
+                item = studio_server.media_item(cropped)
+                self.assertEqual(item["model_requested"], "gpt-image-2")
+                self.assertEqual(item["provider"], "openai")
+                self.assertTrue(all(item[key] is None for key in NATIVE_SELECTION_CONTEXT))
+                studio_server.write_media_receipt(original, {key: None for key in NATIVE_SELECTION_CONTEXT})
+                receipt = studio_server.read_sidecar(original)
+                self.assertTrue(all(receipt[key] is None for key in NATIVE_SELECTION_CONTEXT))
+
+    def test_missing_catalog_cannot_recreate_unsafe_compatibility_rows(self) -> None:
+        with patch.object(studio_server, "_load_image_contract", return_value=None):
+            payload = studio_server.studio_models_payload()
+        self.assertFalse(payload["success"])
+        self.assertEqual(payload["models"], [])
+        self.assertIn("目录不可用", payload["error"])
+
+    def test_nb21_confirmation_uses_its_route_and_reference_limit(self) -> None:
+        providers = [
+            {"provider": "codex", "subscription": True, "default_model": "gpt-image-2"},
+            {"provider": "gemini", "api_key": True, "default_model": "gemini-3.1-flash-image"},
+        ]
+        job = {"provider": "auto", "model": "gemini-nano-banana-2.1", "aspect": "3:2", "resolution": "4k", "prompt": "synthetic", "images": ["synthetic.png"] * 4}
+        with patch.dict(os.environ, {"LOCAL_IMAGE_GEN_STUDIO_FIXTURE": ""}), patch.object(
+            studio_server, "current_studio_providers", return_value=providers
+        ), patch.object(studio_server, "reference_image_path"):
+            rows = studio_server.normalize_studio_jobs([job])
+            self.assertEqual(rows[0]["provider"], "gemini")
+            self.assertEqual(rows[0]["resolution"], "4k")
+            self.assertEqual(len(rows[0]["images"]), 4)
+            with self.assertRaisesRegex(ValueError, "最多可带 4"):
+                studio_server.normalize_studio_jobs([{**job, "images": job["images"] + ["synthetic.png"]}])
+            with self.assertRaisesRegex(ValueError, "含系列前一张"):
+                studio_server.normalize_studio_jobs([job, {**job, "chain_prev": True}], mode="series")
+
+    def test_confirm_honors_explicit_model_route_and_model_canvas_limits(self) -> None:
+        providers = [
+            {"provider": "codex", "subscription": True, "default_model": "gpt-image-2"},
+            {"provider": "openai", "api_key": True, "default_model": "gpt-image-2"},
+            {"provider": "gemini", "api_key": True, "default_model": "gemini-3.1-flash-image"},
+        ]
+        with patch.dict(os.environ, {"LOCAL_IMAGE_GEN_STUDIO_FIXTURE": ""}), patch.object(
+            studio_server, "current_studio_providers", return_value=providers
+        ):
+            rows = studio_server.normalize_studio_jobs([{
+                "provider": "auto", "model": "gpt-image-2.6-flare", "aspect": "3:2", "prompt": "synthetic"
+            }])
+            self.assertEqual(rows[0]["provider"], "openai")
+            with self.assertRaisesRegex(ValueError, "不支持 2:1"):
+                studio_server.normalize_studio_jobs([{
+                    "provider": "gemini", "model": "gemini-3.1-flash-lite-image", "aspect": "2:1", "prompt": "synthetic"
+                }])
 
     def test_version_doctor_payload_preserves_live_update_check(self) -> None:
         with patch.object(

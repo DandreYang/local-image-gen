@@ -162,7 +162,8 @@ export function usableModelOptions(models, providers, provider) {
     if (wanted && row.provider !== wanted) continue;
     if (!wanted && seen.has(row.model)) continue;
     seen.add(row.model);
-    rows.push({ value: row.model, label: wanted ? row.model : `${row.model} · ${row.provider}`, provider: row.provider, row });
+    const label = row.display_name || row.model;
+    rows.push({ value: row.model, label: wanted ? label : `${label} · ${row.provider}`, provider: row.provider, row });
   }
   return rows;
 }
@@ -174,6 +175,17 @@ export function resolutionOptionsFor(modelRow) {
 export function qualityOptionsFor(modelRow) {
   const list = (modelRow && modelRow.qualities) || [];
   return list.length ? [...list] : ["auto"];
+}
+
+export function normalizeSettingsForModel(current, modelRow) {
+  if (!modelRow) return current;
+  const qualities = qualityOptionsFor(modelRow);
+  const preferredQuality = qualities.includes("high") ? "high" : qualities.at(-1);
+  const quality = qualities.includes(current.quality) ? current.quality : preferredQuality;
+  const resolutions = resolutionOptionsFor(modelRow);
+  const resolution = resolutions.includes(current.resolution) ? current.resolution : resolutions.at(-1);
+  if (quality === current.quality && resolution === current.resolution) return current;
+  return { ...current, quality, resolution };
 }
 
 export function aspectOptionsFor(models, provider, model) {
@@ -281,7 +293,7 @@ function withRequested(actual, requested) {
 export function itemFactRows(item = {}) {
   const pixels = item.actual_width && item.actual_height ? `${item.actual_width}x${item.actual_height}` : item.size || "";
   return [
-    { label: "通路 / 模型", value: `${item.provider || item.provider_requested || "—"} · ${item.model || item.model_requested || "默认"}` },
+    { label: "通路 / 模型", value: `${item.provider || item.provider_requested || "—"} · ${modelIdentityLabel(item)}` },
     { label: "比例", value: withRequested(item.aspect_ratio, item.aspect_requested) },
     { label: "像素", value: withRequested(pixels, item.resolution_requested) },
     { label: "格式", value: item.actual_mime || "—" },
@@ -335,4 +347,16 @@ export function providerLabel(requested, actual) {
   const asked = String(requested || "").trim() || "auto";
   if (!real || real === "auto") return asked;
   return asked === "auto" ? `auto → ${real}` : real;
+}
+
+export function modelIdentityLabel(item = {}) {
+  const requested = item.model_selection === "provider_default"
+    ? item.model_display_name || "Codex 原生默认"
+    : item.model_requested || item.model || "默认模型";
+  const actual = item.model_reported && item.model_evidence === "provider_response" ? item.model_reported : "未知";
+  return `请求 ${requested} · 实际 ${actual}`;
+}
+
+export function auxiliaryCallLabel(payload = {}) {
+  return Number.isInteger(payload.calls) && payload.calls >= 0 ? `${payload.calls} 次文本调用` : "文本调用次数未知";
 }

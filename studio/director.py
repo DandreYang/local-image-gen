@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import json
 import subprocess
 import sys
@@ -19,6 +20,14 @@ import local_image_gen as cli  # noqa: E402
 from job import _extract_json_object, _research_token, _response_text  # noqa: E402
 
 LOOK_TIMEOUT = 90
+_LOOK_CALLS = contextvars.ContextVar("local_image_gen_look_calls", default=None)
+
+
+def _record_look_call() -> None:
+    counter = _LOOK_CALLS.get()
+    if counter is not None:
+        counter["calls"] += 1
+
 LOOK_MODEL = "grok-4.6"
 OFFICIAL_GROK = "https://api.x.ai/v1"
 LOOK_MODELS = {
@@ -120,6 +129,7 @@ def _call_grok_director(backend: Dict[str, str], system: str, user: str, image_u
     content: List[Dict[str, Any]] = [{"type": "input_text", "text": user}]
     if image_url:
         content.insert(0, {"type": "input_image", "image_url": image_url})
+    _record_look_call()
     _, payload, _ = cli.http_request(
         f"{auth['base_url'].rstrip('/')}/responses",
         headers={
@@ -148,6 +158,7 @@ def _call_openai_director(backend: Dict[str, str], system: str, user: str, image
             {"type": "text", "text": user},
             {"type": "image_url", "image_url": {"url": image_url}},
         ]
+    _record_look_call()
     _, payload, _ = cli.http_request(
         f"{backend['base_url'].rstrip('/')}/chat/completions",
         headers={
@@ -176,6 +187,7 @@ def _call_gemini_director(backend: Dict[str, str], system: str, user: str, image
     if image_url:
         mime, blob = _split_data_url(image_url)
         parts.append({"inline_data": {"mime_type": mime, "data": blob}})
+    _record_look_call()
     _, payload, _ = cli.http_request(
         f"{backend['base_url'].rstrip('/')}/models/{LOOK_MODELS['gemini']}:generateContent",
         headers={
@@ -199,6 +211,7 @@ def _call_codex_director(system: str, user: str, image_url: Optional[str]) -> st
     content: List[Dict[str, Any]] = [{"type": "input_text", "text": user}]
     if image_url:
         content.insert(0, {"type": "input_image", "image_url": image_url})
+    _record_look_call()
     _, payload, _ = cli.http_request(
         cli.CODEX_RESPONSES_ENDPOINT,
         headers={
@@ -236,26 +249,32 @@ def _call_director(backend: Dict[str, str], system: str, user: str, image_url: O
     raise cli.ImageGenError(f"unsupported look backend: {provider}")
 
 
-def _call_director_with_fallback(system: str, user: str, image_url: Optional[str] = None) -> Tuple[str, Dict[str, str]]:
+def _call_director_with_fallback(system: str, user: str, image_url: Optional[str] = None, *, allow_fallback: bool = False) -> Tuple[str, Dict[str, Any]]:
     backends = list_look_backends()
     if not backends:
-        raise cli.ImageGenError(_no_look_backend_error())
+        error = cli.ImageGenError(_no_look_backend_error())
+        error.attempted_backends = []
+        raise error
     errors: List[str] = []
-    for backend in backends:
+    attempted: List[str] = []
+    for backend in backends if allow_fallback else backends[:1]:
+        attempted.append(str(backend.get("provider") or "unknown"))
         try:
             text = _call_director(backend, system, user, image_url)
         except cli.ImageGenError as exc:
             errors.append(f"{backend.get('provider')}: {exc}")
             continue
         if text and str(text).strip():
-            return str(text), backend
+            return str(text), {**backend, "attempted_backends": attempted}
         errors.append(f"{backend.get('provider')}: empty")
-    raise cli.ImageGenError("看图通道都失败了。 " + " | ".join(errors[:4]))
+    error = cli.ImageGenError("看图通道失败。 " + " | ".join(errors[:4]))
+    error.attempted_backends = attempted
+    raise error
 
 
-def look_at_image(path: Path, *, draft: str = "", brief: str = "") -> Dict[str, Any]:
+def look_at_image(path: Path, *, draft: str = "", brief: str = "", allow_fallback: bool = False) -> Dict[str, Any]:
     if not path.is_file():
-        return {"success": False, "looked": False, "error": "image missing"}
+        return {"success": False, "looked": False, "error": "image missing", "calls": 0, "attempts": 0, "attempted_backends": []}
     user_text = (
         "用户原话：\n"
         + (brief or "（无）")
@@ -263,14 +282,22 @@ def look_at_image(path: Path, *, draft: str = "", brief: str = "") -> Dict[str, 
         + (draft or "（无）")
         + "\n\n请看图并对照。"
     )
+    counter = {"calls": 0}
+    token = _LOOK_CALLS.set(counter)
     try:
         text, backend = _call_director_with_fallback(
             LOOK_INSTRUCTIONS,
             user_text,
             data_url_for_look(path),
+            allow_fallback=allow_fallback,
         )
-    except cli.ImageGenError as exc:
-        return {"success": False, "looked": False, "error": str(exc)}
+    except (cli.ImageGenError, OSError) as exc:
+        attempted = getattr(exc, "attempted_backends", [])
+        return {"success": False, "looked": False, "error": cli.redact_secrets(str(exc)),
+                "attempted_backends": attempted, "calls": counter["calls"], "attempts": len(attempted),
+                "allow_fallback": allow_fallback}
+    finally:
+        _LOOK_CALLS.reset(token)
     if not text.strip():
         return {"success": False, "looked": False, "error": "看图没有返回文字。"}
     payload = parse_look_payload(text)
@@ -278,4 +305,6 @@ def look_at_image(path: Path, *, draft: str = "", brief: str = "") -> Dict[str, 
     payload["looked"] = True
     payload["backend"] = backend.get("provider")
     payload["raw"] = text[:1500]
+    attempted = backend.get("attempted_backends") or []
+    payload.update(attempted_backends=attempted, calls=counter["calls"], attempts=len(attempted), allow_fallback=allow_fallback)
     return payload

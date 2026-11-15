@@ -10,7 +10,11 @@ async function request(path, options = {}) {
     throw new Error(text.slice(0, 300) || `Studio 返回了 ${response.status}`);
   }
   if (!response.ok || payload.success === false) {
-    throw new Error(payload.error || payload.message || `Studio 请求失败（${response.status}）`);
+    const error = new Error(payload.error || payload.message || `Studio 请求失败（${response.status}）`);
+    error.status = response.status;
+    error.code = payload.code;
+    error.existing_batch = payload.existing_batch;
+    throw error;
   }
   return payload;
 }
@@ -83,6 +87,49 @@ export function confirmGenerate(body) {
 
 export function getBatch(batchId) {
   return request(`/api/batch?id=${encodeURIComponent(batchId)}`);
+}
+
+export function getBatchByRequest(requestId) {
+  return request(`/api/batch?request_id=${encodeURIComponent(requestId)}`);
+}
+
+export async function retryBatch(body) {
+  try {
+    return await request("/api/retry-batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  } catch (error) {
+    if (error.status === 409 && error.code === "RETRY_SUPERSEDED" && typeof error.existing_batch?.batch_id === "string" && error.existing_batch.batch_id) return error.existing_batch;
+    throw error;
+  }
+}
+
+export function exportArtifact(body) {
+  return request("/api/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+}
+
+/** Recover an accepted request before considering a same-key resend. */
+export async function submitOrReconnect(body, { kind = "confirm", lookupFirst = false, beforeResubmit = () => true } = {}) {
+  const submit = kind === "retry" ? retryBatch : confirmGenerate;
+  if (!lookupFirst) {
+    try { return await submit(body); }
+    catch (cause) { if (cause.status && cause.status < 500) throw cause; }
+  }
+  try { return await getBatchByRequest(body.request_id); }
+  catch (cause) {
+    if (cause.status === 404) {
+      if (!beforeResubmit()) {
+        const unavailable = new Error("已确认原请求未接收，请恢复可用通路后重新确认。");
+        unavailable.status = 400;
+        throw unavailable;
+      }
+      try { return await submit(body); }
+      catch (retryError) {
+        if (!retryError.status || retryError.status >= 500) retryError.connectionUnknown = true;
+        throw retryError;
+      }
+    }
+    cause.connectionUnknown = true;
+    throw cause;
+  }
 }
 
 export function lookAtImage(body) {

@@ -20,3 +20,4 @@ Build app UI in `src/`. Keep `.openai/hosting.json`, `worker/index.js`, `scripts
 - The real API proxy is local-only. Hosted/Sites builds must fail closed for `/studio-api`; never turn this into a remote gateway to a user's machine.
 - Reference images must use a visible click/drop surface with thumbnail previews and removal; hidden-input-only behavior is not acceptable.
 - Do not use browser-native `<select>` controls in the generation strip. Use the shared future-tech listbox with keyboard and screen-reader support.
+- Default to Codex with the GPT Image family when choosing an image-generation route; an explicitly selected provider or model takes precedence. Determine support for specific new models from the capability catalog, and never treat a controller model selector as an image-generation model ID.

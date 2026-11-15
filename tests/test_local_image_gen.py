@@ -41,8 +41,48 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(image_gen.catalog_provider("gpt-image-2"), "codex")
 
     def test_gemini_legacy_and_lite_models_do_not_advertise_fake_2k_or_4k(self) -> None:
-        self.assertEqual(image_gen.MODEL_CATALOG["gemini-2.5-flash-image-preview"]["resolutions"], ("1k",))
+        self.assertEqual(image_gen.MODEL_CATALOG["gemini-2.5-flash-image"]["resolutions"], ("1k",))
         self.assertEqual(image_gen.MODEL_CATALOG["gemini-3.1-flash-lite-image"]["resolutions"], ("1k",))
+
+    def test_gemini_ga_id_and_pinned_openai_snapshot_are_preserved(self) -> None:
+        self.assertEqual(image_gen.canonical_model("gemini-2.5-flash-image-preview"), "gemini-2.5-flash-image")
+        self.assertEqual(image_gen.canonical_model("gpt-image-2.5-sunburst-2026-09-08"), "gpt-image-2.5-sunburst-2026-09-08")
+        self.assertEqual(image_gen.canonical_model("nano-banana-2.1"), "gemini-nano-banana-2.1")
+
+    def test_unavailable_catalog_models_fail_before_credentials_or_output(self) -> None:
+        for model, status in (("gpt-image-1", "retired"), ("imagine-pro", "retired"), ("grok-imagine-image-pro", "retired")):
+            with self.subTest(model=model):
+                args = image_gen.parse_args(["sample", "--model", model, "--dry-run"])
+                with patch.object(image_gen, "env_search_files", side_effect=AssertionError("no credential search")), \
+                     patch.object(image_gen, "prepare_output", side_effect=AssertionError("no output write")), \
+                     patch.object(image_gen, "compile_job_prompt", side_effect=AssertionError("no text inference")):
+                    with self.assertRaisesRegex(image_gen.ImageGenError, status):
+                        image_gen.run_job(args)
+
+    def test_known_model_cannot_be_sent_to_an_unverified_transport(self) -> None:
+        args = image_gen.parse_args(["sample", "--provider", "codex", "--model", "gpt-image-2.6-flare", "--dry-run"])
+        with patch.object(image_gen, "env_search_files", side_effect=AssertionError("no credential search")):
+            with self.assertRaisesRegex(image_gen.ImageGenError, "not supported with codex"):
+                image_gen.run_job(args)
+
+    def test_official_models_dry_run_preserves_request_id_without_identity_claim(self) -> None:
+        models = [name for name, row in image_gen.MODEL_CATALOG.items()
+                  if row["provider"] == "openai" and row["lifecycle"]["status"] == "active"]
+        self.assertIn("gpt-image-2.6-sunburst", models)
+        self.assertIn("gpt-image-2.6-flare", models)
+        for model in models:
+            with self.subTest(model=model):
+                args = image_gen.parse_args(["sample", "--provider", "openai", "--model", model, "--raw", "--dry-run"])
+                with patch.object(image_gen, "env_search_files", return_value=[]), \
+                     patch.object(image_gen, "first_env", return_value=None), \
+                     patch.object(image_gen, "prepare_output", return_value=(Path("/unused.png"), None)), \
+                     patch.object(image_gen, "http_request", side_effect=AssertionError("no image inference")):
+                    result = image_gen.run_job(args)
+                self.assertEqual(result["request"]["model"], model)
+                self.assertEqual(result["model_requested"], model)
+                self.assertIsNone(result["model_reported"])
+                self.assertEqual(result["model_evidence"], "unknown")
+                self.assertNotIn("response_format", result["request"])
 
     def test_runtime_rejects_a_resolution_the_selected_model_does_not_support(self) -> None:
         legacy = image_gen.parse_args(
@@ -56,6 +96,34 @@ class CatalogTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(image_gen.ImageGenError, "does not support resolution"):
             image_gen.run_job(codex)
+
+    def test_gemini_rejects_model_specific_unsupported_aspect_before_output(self) -> None:
+        for model in ("gemini-2.5-flash-image", "gemini-3.1-flash-lite-image"):
+            with self.subTest(model=model):
+                args = image_gen.parse_args(["sample", "--provider", "gemini", "--model", model, "--aspect", "2:1", "--resolution", "1k", "--dry-run"])
+                with patch.object(image_gen, "env_search_files", return_value=[]), \
+                     patch.object(image_gen, "prepare_output", side_effect=AssertionError("no output write")), \
+                     patch.object(image_gen, "http_request", side_effect=AssertionError("no image inference")):
+                    with self.assertRaisesRegex(image_gen.ImageGenError, "does not support aspect ratio 2:1"):
+                        image_gen.run_job(args)
+
+    def test_gemini_high_quality_mapping_respects_one_k_only_models(self) -> None:
+        for model in ("gemini-2.5-flash-image", "gemini-3.1-flash-lite-image"):
+            for resolution in ([], ["--resolution", "1k"]):
+                with self.subTest(model=model, resolution=resolution):
+                    args = image_gen.parse_args(["sample", "--provider", "gemini", "--model", model, "--quality", "high", "--raw", "--dry-run", *resolution])
+                    with patch.object(image_gen, "env_search_files", return_value=[]), \
+                         patch.object(image_gen, "first_env", return_value=None), \
+                         patch.object(image_gen, "prepare_output", return_value=(Path("/unused.png"), None)), \
+                         patch.object(image_gen, "http_request", side_effect=AssertionError("no image inference")):
+                        result = image_gen.run_job(args)
+                    self.assertEqual(result["request"]["generationConfig"]["imageConfig"]["imageSize"], "1K")
+                    if not resolution:
+                        self.assertTrue(any("requested 1K" in note for note in result["notes"]))
+
+    def test_explicit_gemini_resolution_wins_over_quality_mapping(self) -> None:
+        self.assertEqual(image_gen.map_gemini_image_size("high", "1k"), "1K")
+        self.assertEqual(image_gen.map_gemini_image_size("low", "4k"), "4K")
 
 
 class AspectAndQualityTests(unittest.TestCase):
@@ -304,6 +372,32 @@ class SseTests(unittest.TestCase):
 
 
 class RoutingTests(unittest.TestCase):
+    def test_auto_prefers_codex_across_harnesses_but_explicit_choices_win(self) -> None:
+        status = [
+            {"provider": "grok", "subscription": True, "api_key": False},
+            {"provider": "codex", "subscription": True, "api_key": False},
+            {"provider": "gemini", "subscription": False, "api_key": True},
+        ]
+        with patch.object(image_gen, "list_provider_status", return_value=status):
+            for harness in (None, "grok", "cursor", "antigravity", "gemini"):
+                with self.subTest(harness=harness), patch.object(image_gen, "detect_harness", return_value=harness):
+                    self.assertEqual(image_gen.choose_auto_provider(None, []), "codex")
+            self.assertEqual(image_gen.resolve_provider("grok", None, []), "grok")
+            self.assertEqual(image_gen.resolve_provider("auto", "grok-imagine-image-2.0", []), "grok")
+            self.assertEqual(image_gen.resolve_provider("auto", "nano-banana", []), "gemini")
+
+    def test_new_and_future_gpt_image_ids_auto_require_the_official_route(self) -> None:
+        status = [
+            {"provider": "codex", "subscription": True, "api_key": False},
+            {"provider": "openai", "subscription": False, "api_key": True},
+        ]
+        for model in ("gpt-image-2.6-sunburst", "gpt-image-future-unknown", "chatgpt-image-latest"):
+            with self.subTest(model=model), patch.object(image_gen, "list_provider_status", return_value=status):
+                self.assertEqual(image_gen.choose_auto_provider(model, []), "openai")
+            with patch.object(image_gen, "list_provider_status", return_value=status[:1]):
+                with self.assertRaisesRegex(image_gen.ImageGenError, "official OpenAI Images API"):
+                    image_gen.choose_auto_provider(model, [])
+
     def test_auto_uses_model_family(self) -> None:
         original = image_gen.list_provider_status
         original_harness = image_gen.detect_harness
@@ -335,18 +429,18 @@ class RoutingTests(unittest.TestCase):
                 {"provider": "codex", "subscription": True, "api_key": False},
                 {"provider": "antigravity", "subscription": True, "api_key": False},
                 {"provider": "cursor", "subscription": True, "api_key": False},
-                {"provider": "gemini", "subscription": False, "api_key": False},
+                {"provider": "gemini", "subscription": False, "api_key": True},
                 {"provider": "openai", "subscription": False, "api_key": False},
                 {"provider": "xai", "subscription": False, "api_key": False},
             ]
             self.assertEqual(image_gen.choose_auto_provider("gpt-image-2", []), "codex")
-            self.assertEqual(image_gen.choose_auto_provider(None, []), "grok")
-            self.assertEqual(image_gen.choose_auto_provider("nano-banana", []), "antigravity")
+            self.assertEqual(image_gen.choose_auto_provider(None, []), "codex")
+            self.assertEqual(image_gen.choose_auto_provider("nano-banana", []), "gemini")
         finally:
             image_gen.list_provider_status = original  # type: ignore[method-assign]
             image_gen.detect_harness = original_harness  # type: ignore[method-assign]
 
-    def test_nano_banana_falls_back_to_cursor(self) -> None:
+    def test_nano_banana_auto_excludes_cursor(self) -> None:
         original = image_gen.list_provider_status
         original_harness = image_gen.detect_harness
         try:
@@ -360,12 +454,13 @@ class RoutingTests(unittest.TestCase):
                 {"provider": "openai", "subscription": False, "api_key": False},
                 {"provider": "xai", "subscription": False, "api_key": False},
             ]
-            self.assertEqual(image_gen.choose_auto_provider("nano-banana-pro", []), "cursor")
+            with self.assertRaises(image_gen.ImageGenError):
+                image_gen.choose_auto_provider("nano-banana-pro", [])
         finally:
             image_gen.list_provider_status = original  # type: ignore[method-assign]
             image_gen.detect_harness = original_harness  # type: ignore[method-assign]
 
-    def test_auto_order_is_grok_codex_agy_cursor(self) -> None:
+    def test_auto_order_excludes_agents(self) -> None:
         original = image_gen.list_provider_status
         original_harness = image_gen.detect_harness
         all_up = [
@@ -380,11 +475,11 @@ class RoutingTests(unittest.TestCase):
         try:
             image_gen.detect_harness = lambda: None  # type: ignore[method-assign]
             image_gen.list_provider_status = lambda _files: all_up  # type: ignore[method-assign]
-            self.assertEqual(image_gen.choose_auto_provider(None, []), "grok")
-            image_gen.list_provider_status = lambda _files: [  # type: ignore[method-assign]
-                {**row, "subscription": row["provider"] != "grok"} for row in all_up
-            ]
             self.assertEqual(image_gen.choose_auto_provider(None, []), "codex")
+            image_gen.list_provider_status = lambda _files: [  # type: ignore[method-assign]
+                {**row, "subscription": row["provider"] != "codex"} for row in all_up
+            ]
+            self.assertEqual(image_gen.choose_auto_provider(None, []), "grok")
             image_gen.list_provider_status = lambda _files: [  # type: ignore[method-assign]
                 {
                     **row,
@@ -392,11 +487,13 @@ class RoutingTests(unittest.TestCase):
                 }
                 for row in all_up
             ]
-            self.assertEqual(image_gen.choose_auto_provider(None, []), "antigravity")
+            with self.assertRaises(image_gen.ImageGenError):
+                image_gen.choose_auto_provider(None, [])
             image_gen.list_provider_status = lambda _files: [  # type: ignore[method-assign]
                 {**row, "subscription": row["provider"] == "cursor"} for row in all_up
             ]
-            self.assertEqual(image_gen.choose_auto_provider(None, []), "cursor")
+            with self.assertRaises(image_gen.ImageGenError):
+                image_gen.choose_auto_provider(None, [])
         finally:
             image_gen.list_provider_status = original  # type: ignore[method-assign]
             image_gen.detect_harness = original_harness  # type: ignore[method-assign]
@@ -412,7 +509,11 @@ class DryRunTests(unittest.TestCase):
         self.assertEqual(result["provider"], "codex")
         self.assertTrue(result["experimental"])
         self.assertEqual(result["request"]["size"], "1536x1024")
-        self.assertEqual(result["request"]["response_model"], "gpt-5.6-terra")
+        self.assertEqual(result["request"]["model"], "gpt-image-2")
+        self.assertEqual(result["model_requested"], "codex-native-default")
+        self.assertEqual(result["model_selection"], "provider_default")
+        self.assertTrue(result["endpoint"].endswith("/images/generations"))
+        self.assertNotIn("response_model", result["request"])
 
     def test_grok_dry_run_maps_high(self) -> None:
         args = image_gen.parse_args(
@@ -436,7 +537,7 @@ class DryRunTests(unittest.TestCase):
 
     def test_antigravity_dry_run(self) -> None:
         args = image_gen.parse_args(
-            ["fox in snow", "--provider", "antigravity", "--aspect-ratio", "3:4", "--resolution", "2k", "--dry-run"]
+            ["fox in snow", "--provider", "antigravity", "--aspect-ratio", "3:4", "--resolution", "2k", "--dry-run", "--experimental-agent"]
         )
         result = image_gen.run_job(args)
         self.assertTrue(result["dry_run"])
@@ -444,7 +545,7 @@ class DryRunTests(unittest.TestCase):
 
     def test_agy_is_antigravity_alias(self) -> None:
         args = image_gen.parse_args(
-            ["fox in snow", "--provider", "agy", "--aspect-ratio", "3:4", "--resolution", "2k", "--dry-run"]
+            ["fox in snow", "--provider", "agy", "--aspect-ratio", "3:4", "--resolution", "2k", "--dry-run", "--experimental-agent"]
         )
         result = image_gen.run_job(args)
         self.assertEqual(result["provider"], "antigravity")
@@ -455,13 +556,16 @@ class DryRunTests(unittest.TestCase):
 
     def test_cursor_dry_run(self) -> None:
         args = image_gen.parse_args(
-            ["poster", "--provider", "cursor", "--aspect-ratio", "16:9", "--quality", "high", "--dry-run"]
+            ["poster", "--provider", "cursor", "--aspect-ratio", "16:9", "--quality", "high", "--dry-run", "--experimental-agent"]
         )
         result = image_gen.run_job(args)
         self.assertTrue(result["dry_run"])
         self.assertEqual(result["provider"], "cursor")
         self.assertEqual(result["model"], "gemini-3-pro-image")
         self.assertEqual(result["request"]["aspect_ratio"], "16:9")
+        self.assertEqual(result["command"][-1], "<prompt>")
+        self.assertEqual(result["command"].count("<prompt>"), 1)
+        self.assertNotIn("GenerateImage.aspect_ratio:", " ".join(result["command"]))
 
     def test_official_gemini_pro_dry_run_sends_uppercase_2k(self) -> None:
         args = image_gen.parse_args(
@@ -752,7 +856,7 @@ class CliContractTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("0.1.5", result.stdout)
+        self.assertIn(image_gen.__version__, result.stdout)
 
     def test_list_models_json(self) -> None:
         result = subprocess.run(
@@ -769,19 +873,28 @@ class CliContractTests(unittest.TestCase):
         self.assertIn("gemini-3.1-flash-image", models)
 
     def test_list_providers_json(self) -> None:
-        result = subprocess.run(
-            [sys.executable, str(MODULE_PATH), "--list-providers"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        payload = json.loads(result.stdout)
+        # Exercise the real list command without inspecting the developer's logins.
+        output = io.StringIO()
+        print_json = image_gen.print_json
+        with patch.object(image_gen, "grok_auth_available", return_value=False), \
+             patch.object(image_gen, "codex_auth_available", return_value=False), \
+             patch.object(image_gen, "antigravity_auth_available", return_value=False), \
+             patch.object(image_gen, "cursor_auth_available", return_value=False), \
+             patch.object(image_gen, "env_search_files", return_value=[]), \
+             patch.object(image_gen, "first_env", return_value=None), \
+             patch.object(image_gen, "print_json", side_effect=lambda value: print_json(value, stream=output)):
+            self.assertEqual(image_gen.main(["--list-providers"]), 0)
+        payload = json.loads(output.getvalue())
         names = {item["provider"] for item in payload["providers"]}
         self.assertEqual(names, {"grok", "codex", "antigravity", "cursor", "gemini", "openai", "xai"})
 
     def test_list_providers_official_api_bases(self) -> None:
-        with patch.dict(os.environ, _env_without_bases(), clear=True):
+        with patch.dict(os.environ, _env_without_bases(), clear=True), \
+             patch.object(image_gen, "grok_auth_available", return_value=False), \
+             patch.object(image_gen, "codex_auth_available", return_value=False), \
+             patch.object(image_gen, "antigravity_auth_available", return_value=False), \
+             patch.object(image_gen, "cursor_auth_available", return_value=False), \
+             patch.object(image_gen, "first_env", return_value=None):
             rows = {item["provider"]: item for item in image_gen.list_provider_status([])}
         self.assertEqual(rows["openai"]["api_base"], "https://api.openai.com/v1")
         self.assertEqual(rows["openai"]["api_base_source"], "official")
@@ -937,7 +1050,7 @@ class PromptCompileCliTests(unittest.TestCase):
         ):
             result = image_gen.run_job(
                 image_gen.parse_args(
-                    ["产品静物", "--provider", "grok", "--optimize", "auto", "--dry-run"]
+                    ["产品静物", "--provider", "grok", "--optimize", "auto", "--allow-fallback", "--dry-run"]
                 )
             )
         self.assertTrue(result["prompt"]["optimize"]["applied"])
@@ -1063,7 +1176,7 @@ class PromptCompileCliTests(unittest.TestCase):
             ), patch.dict(os.environ, _env_without_credentials(OPENAI_API_KEY="sk-test"), clear=True):
                 result = image_gen.run_job(
                     image_gen.parse_args(
-                        ["封面", "--provider", "grok", "--optimize", "auto", "--dry-run"]
+                        ["封面", "--provider", "grok", "--optimize", "auto", "--allow-fallback", "--dry-run"]
                     )
                 )
         finally:
@@ -1587,9 +1700,9 @@ class DyroOptionalTests(unittest.TestCase):
         self.assertTrue(payload["dyro"]["optional"])
         self.assertIn("output_dir", payload["dyro"])
         self.assertIn("output_store", payload["dyro"])
-        self.assertEqual(payload["version"], "0.1.5")
+        self.assertEqual(payload["version"], image_gen.__version__)
         self.assertEqual(payload["cli"], "local-image-gen")
-        self.assertEqual(payload["install"]["version"], "0.1.5")
+        self.assertEqual(payload["install"]["version"], image_gen.__version__)
         self.assertEqual(payload["install"]["check_error"], "skipped")
         self.assertIsNone(payload["install"]["latest"])
         self.assertIsNone(payload["install"]["update_available"])
@@ -1723,7 +1836,7 @@ class SelfUpdateTests(unittest.TestCase):
     def test_doctor_payload_records_latest(self) -> None:
         with patch.object(image_gen, "fetch_latest_version", return_value="9.9.9"), patch.object(
             image_gen, "update_check_enabled", return_value=True
-        ):
+        ), patch.object(image_gen, "list_provider_status", return_value=[]):
             payload = image_gen.doctor_payload([])
         self.assertTrue(payload["install"]["update_available"])
         self.assertEqual(payload["install"]["latest"], "9.9.9")
@@ -1861,7 +1974,10 @@ class SelfUpdateTests(unittest.TestCase):
         def boom(*_args, **_kwargs):
             raise AssertionError("fetch_latest_version must not run")
 
-        with patch.object(image_gen, "fetch_latest_version", side_effect=boom):
+        with patch.object(image_gen, "fetch_latest_version", side_effect=boom), \
+             patch.object(image_gen, "list_provider_status", return_value=[]), \
+             patch.object(image_gen, "env_search_files", return_value=[]), \
+             patch.object(image_gen, "print_json"):
             image_gen.parse_args(["封面", "--dry-run"])
             self.assertEqual(image_gen.main(["--list-providers"]), 0)
             self.assertEqual(image_gen.main(["--list-models"]), 0)
@@ -2259,6 +2375,129 @@ class StudioLaunchTests(unittest.TestCase):
         workflow = (root / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
         self.assertIn("python -m unittest discover -s tests", workflow)
         self.assertTrue((root / "tests" / "test_studio_server.py").is_file())
+
+
+class TrustedExecutionContractTests(unittest.TestCase):
+    def test_agents_require_explicit_opt_in_before_discovery(self):
+        for provider in ("agy", "antigravity", "cursor"):
+            args = image_gen.parse_args(["sample", "--provider", provider, "--dry-run"])
+            with patch.object(image_gen, "env_search_files", side_effect=AssertionError("no credential discovery")):
+                with self.assertRaisesRegex(image_gen.ImageGenError, "experimental-agent"):
+                    image_gen.run_job(args)
+
+    def test_agent_commands_keep_host_permission_controls(self):
+        commands = [image_gen.build_agy_command(Path("agy"), "prompt"),
+                    image_gen.build_cursor_command(Path("cursor-agent"), "prompt", Path("/tmp"))]
+        for command in commands:
+            self.assertFalse(set(command) & {"--dangerously-skip-permissions", "--force", "--trust"})
+
+    def test_model_output_limits_reject_before_optimizer_or_network(self):
+        args = image_gen.parse_args(["sample", "--provider", "codex", "--n", "2", "--dry-run"])
+        with patch.object(image_gen, "compile_job_prompt", side_effect=AssertionError("must validate first")), \
+             patch.object(image_gen, "prepare_output", side_effect=AssertionError("no output mutation")), \
+             patch.object(image_gen, "http_request", side_effect=AssertionError("must not call")):
+            with self.assertRaisesRegex(image_gen.ImageGenError, "at most 1"):
+                image_gen.run_job(args)
+
+    def test_missing_model_evidence_stays_unknown_and_dimensions_are_actual(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "misnamed.jpg"
+            image.write_bytes(_minimal_png(7, 11))
+            result = {"success": True, "model": "requested-only", "image": str(image)}
+            image_gen.write_job_receipt(result)
+            receipt = json.loads(image.with_suffix(".json").read_text())
+        self.assertEqual(receipt["model_requested"], "requested-only")
+        self.assertIsNone(receipt["model_reported"])
+        self.assertEqual(receipt["model_evidence"], "unknown")
+        self.assertEqual(receipt["model_semantics"], "requested_legacy")
+        self.assertEqual((receipt["actual_width"], receipt["actual_height"]), (7, 11))
+        self.assertEqual(receipt["actual_mime"], "image/png")
+
+    def test_provider_response_reports_model_without_inference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "response.png"
+            target.write_bytes(_minimal_png(1, 1))
+            response = {"model": "reported-by-provider", "data": [{"url": "unused"}]}
+            with patch.object(image_gen, "http_request", return_value=(200, response, {})), \
+                 patch.object(image_gen, "save_openai_image_items", return_value=[target]):
+                result = image_gen.run_grok("sample", "requested", "1:1", "medium", "1k", 1, [], "fake", "api_key", target, False, False)
+        self.assertEqual(result["model_requested"], "requested")
+        self.assertEqual(result["model_reported"], "reported-by-provider")
+        self.assertEqual(result["model_evidence"], "provider_response")
+
+    def test_optimizer_no_cross_provider_fallback_and_counts_attempts(self):
+        args = image_gen.parse_args(["sample", "--provider", "grok", "--optimize", "auto"])
+        with patch.object(image_gen, "list_optimize_backends", return_value=[{"provider": "grok"}, {"provider": "openai"}]), \
+             patch.object(image_gen, "invoke_optimize_model", side_effect=image_gen.ImageGenError("mock failure")) as invoke:
+            result = image_gen.compile_job_prompt(args, "grok", "1:1", [], [], allow_fallback=False)
+        meta = result.as_dict()["optimize"]
+        self.assertEqual(invoke.call_count, 1)
+        self.assertEqual(meta["attempted_backends"], ["grok"])
+        self.assertEqual(meta["calls"], 1)
+        self.assertEqual(meta["attempts"], 1)
+
+    def test_optimizer_explicit_fallback_counts_both_attempts(self):
+        args = image_gen.parse_args(["sample", "--provider", "grok", "--optimize", "on", "--allow-fallback"])
+        with patch.object(image_gen, "list_optimize_backends", return_value=[{"provider": "grok"}, {"provider": "openai"}]), \
+             patch.object(image_gen, "invoke_optimize_model", side_effect=[image_gen.ImageGenError("mock failure"), ("A still lake at dusk.", "text-model")]):
+            result = image_gen.compile_job_prompt(args, "grok", "1:1", [], [])
+        self.assertEqual(result.as_dict()["optimize"]["attempted_backends"], ["grok", "openai"])
+        self.assertEqual(result.as_dict()["optimize"]["calls"], 2)
+
+    def test_dry_run_does_not_report_model_as_measured(self):
+        args = image_gen.parse_args(["sample", "--provider", "openai", "--model", "custom-api-model", "--dry-run"])
+        with patch.object(image_gen, "env_search_files", return_value=[]), \
+             patch.object(image_gen, "prepare_output", return_value=(Path("/tmp/unused.png"), None)):
+            result = image_gen.run_job(args)
+        self.assertEqual(result["model_requested"], "custom-api-model")
+        self.assertIsNone(result["model_reported"])
+        self.assertEqual(result["model_evidence"], "unknown")
+        self.assertEqual(result["model_semantics"], "requested_legacy")
+
+    def test_auto_excludes_agent_even_when_it_is_the_current_harness(self):
+        with patch.object(image_gen, "detect_harness", return_value="cursor"), \
+             patch.object(image_gen, "list_provider_status", return_value=[
+                 {"provider": "cursor", "subscription": True, "api_key": False},
+                 {"provider": "gemini", "subscription": False, "api_key": True}]):
+            self.assertEqual(image_gen.choose_auto_provider(None, []), "gemini")
+
+    def test_codex_image_model_comes_only_from_image_call(self):
+        for reported in (None, "image-model-from-response"):
+            image_call = {"type": "image_generation_call", "result": "ZmFrZQ=="}
+            if reported:
+                image_call["model"] = reported
+            event = {"response": {"model": "orchestrating-text-model", "output": [image_call]}}
+            stream = io.BytesIO(("data: " + json.dumps(event) + "\n\ndata: [DONE]\n\n").encode())
+            with patch.object(image_gen.urllib.request, "urlopen", return_value=stream):
+                data = image_gen.stream_codex_image("fake-access", "fake-account", {})
+            self.assertEqual(data, "ZmFrZQ==")
+            self.assertEqual(data.model_reported, reported)
+
+    def test_auth_failure_is_an_attempt_without_a_text_model_call(self):
+        args = image_gen.parse_args(["sample", "--provider", "grok", "--optimize", "auto"])
+        with patch.object(image_gen, "list_optimize_backends", return_value=[{"provider": "grok", "auth": "subscription"}]), \
+             patch.object(image_gen, "refresh_grok_auth", side_effect=image_gen.ImageGenError("mock expired token")), \
+             patch.object(image_gen, "http_request", side_effect=AssertionError("no model HTTP")):
+            meta = image_gen.compile_job_prompt(args, "grok", "1:1", [], []).as_dict()["optimize"]
+        self.assertEqual(meta["attempts"], 1)
+        self.assertEqual(meta["calls"], 0)
+        self.assertEqual(meta["attempted_backends"], ["grok"])
+
+    def test_failed_optimizer_metadata_reaches_cli_error_json(self):
+        args = image_gen.parse_args(["sample", "--provider", "grok", "--optimize", "on"])
+        with patch.object(image_gen, "list_optimize_backends", return_value=[{"provider": "grok"}]), \
+             patch.object(image_gen, "invoke_optimize_model", side_effect=image_gen.ImageGenError("mock provider timeout")):
+            with self.assertRaises(image_gen.ImageGenError) as caught:
+                image_gen.compile_job_prompt(args, "grok", "1:1", [], [])
+        with patch.object(image_gen, "env_search_files", return_value=[]), \
+             patch.object(image_gen, "run_job", side_effect=caught.exception), \
+             patch.object(image_gen, "print_json") as emit:
+            with self.assertRaises(SystemExit) as exited:
+                image_gen.main(["sample", "--provider", "grok"])
+        self.assertEqual(exited.exception.code, 1)
+        self.assertEqual(emit.call_args.args[0]["attempted_backends"], ["grok"])
+        self.assertEqual(emit.call_args.args[0]["calls"], 1)
+        self.assertEqual(emit.call_args.args[0]["prompt"]["optimize"]["attempts"], 1)
 
 
 if __name__ == "__main__":

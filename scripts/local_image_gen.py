@@ -13,6 +13,7 @@ import binascii
 import datetime as dt
 import errno
 import hashlib
+import http.client
 import json
 import mimetypes
 import os
@@ -20,6 +21,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -37,6 +39,9 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from studio_report import dogfood_report  # noqa: E402
+from image_contract import build_identity, model_catalog, provider_capability, routing_defaults  # noqa: E402
+import gemini_interactions  # noqa: E402
+import codex_images  # noqa: E402
 
 from prompt_compile import (  # noqa: E402
     OPTIMIZE_MODES,
@@ -53,7 +58,7 @@ from prompt_compile import (  # noqa: E402
     sanitize_optimized_prompt,
 )
 
-__version__ = "0.1.5"
+__version__ = "0.2.0-preview.1"
 
 CODEX_AUTH_PATH = Path("~/.codex/auth.json").expanduser()
 GROK_AUTH_PATH = Path("~/.grok/auth.json").expanduser()
@@ -88,7 +93,7 @@ API_BASE_ENV_NAMES = {
 
 REQUEST_TIMEOUT = 300
 OPTIMIZE_TIMEOUT = 25
-GROK_MAX_REFERENCE_IMAGES = 3
+GROK_MAX_REFERENCE_IMAGES = provider_capability("grok")["max_reference_images"]
 TOKEN_EXPIRY_SKEW_SECONDS = 60
 DEFAULT_OUTPUT_STEM = "local-generated-image"
 DYRO_TOML_NAME = "dyro.toml"
@@ -103,17 +108,7 @@ ASPECT_ALIASES = {
     "landscape": "16:9",
     "portrait": "9:16",
 }
-SUPPORTED_ASPECTS = (
-    "1:1",
-    "16:9",
-    "9:16",
-    "4:3",
-    "3:4",
-    "3:2",
-    "2:3",
-    "2:1",
-    "1:2",
-)
+SUPPORTED_ASPECTS = tuple(provider_capability("grok")["aspects"])
 CODEX_ASPECT_TO_SIZE = {
     "1:1": "1024x1024",
     "16:9": "1536x1024",
@@ -125,88 +120,20 @@ CODEX_ASPECT_TO_SIZE = {
     "2:1": "1536x1024",
     "1:2": "1024x1536",
 }
-GROK_ASPECTS = set(SUPPORTED_ASPECTS)
-GEMINI_ASPECTS = set(SUPPORTED_ASPECTS)
+GROK_ASPECTS = set(provider_capability("grok")["aspects"])
+GEMINI_ASPECTS = set(provider_capability("gemini")["aspects"])
 
 PROVIDERS = ("auto", "grok", "codex", "gemini", "antigravity", "agy", "cursor", "openai", "xai")
 # Generic --provider auto when the user did not name a model family.
-AUTO_PROVIDER_ORDER = ("grok", "codex", "antigravity", "cursor", "gemini", "xai", "openai")
+AUTO_PROVIDER_ORDER = tuple(routing_defaults()["auto_provider_order"])
 PROVIDER_ALIASES = {"agy": "antigravity"}
 QUALITY_CHOICES = ("auto", "low", "medium", "high")
 RESOLUTION_CHOICES = ("1k", "2k", "4k")
 
 # Gemini CLI public client is used only to refresh an already-issued local token.
-MODEL_CATALOG: Dict[str, Dict[str, Any]] = {
-    "grok-imagine-image-2.0": {
-        "provider": "grok",
-        "aliases": ("grok-imagine", "grok-imagine-2", "imagine-2", "imagine"),
-        "resolutions": ("1k", "2k"),
-        "qualities": ("low", "medium"),
-    },
-    "grok-imagine-image": {
-        "provider": "grok",
-        "aliases": ("grok-imagine-1", "imagine-1"),
-        "resolutions": ("1k", "2k"),
-        "qualities": (),
-    },
-    "grok-imagine-image-quality": {
-        "provider": "grok",
-        "aliases": ("grok-imagine-quality", "grok-imagine-pro", "imagine-pro"),
-        "resolutions": ("1k", "2k"),
-        "qualities": (),
-    },
-    "gpt-image-2": {
-        "provider": "codex",
-        "aliases": ("gpt-image", "codex-image"),
-        "resolutions": (),
-        "qualities": ("low", "medium", "high", "auto"),
-    },
-    "gpt-image-1": {
-        "provider": "openai",
-        "aliases": (),
-        "resolutions": (),
-        "qualities": ("low", "medium", "high", "auto"),
-    },
-    "gemini-3.1-flash-image": {
-        "provider": "antigravity",
-        "aliases": (
-            "nano-banana-2",
-            "nano-banana",
-            "gemini-3.1-flash-image-preview",
-            "gemini-flash-image",
-        ),
-        "resolutions": ("1k", "2k", "4k"),
-        "qualities": (),
-    },
-    "gemini-3-pro-image": {
-        "provider": "antigravity",
-        "aliases": ("nano-banana-pro", "gemini-3-pro-image-preview"),
-        "resolutions": ("1k", "2k", "4k"),
-        "qualities": (),
-    },
-    "gemini-2.5-flash-image-preview": {
-        "provider": "antigravity",
-        "aliases": ("nano-banana-v1", "gemini-2.5-flash-image"),
-        "resolutions": ("1k",),
-        "qualities": (),
-    },
-    "gemini-3.1-flash-lite-image": {
-        "provider": "antigravity",
-        "aliases": ("nano-banana-lite", "gemini-3.1-flash-lite-image-preview"),
-        "resolutions": ("1k",),
-        "qualities": (),
-    },
-}
+MODEL_CATALOG: Dict[str, Dict[str, Any]] = model_catalog()
 
-DEFAULT_MODEL_FOR_PROVIDER = {
-    "grok": "grok-imagine-image-2.0",
-    "xai": "grok-imagine-image-2.0",
-    "codex": "gpt-image-2",
-    "openai": "gpt-image-2",
-    "gemini": "gemini-3.1-flash-image",
-    "antigravity": "gemini-3.1-flash-image",
-    "cursor": "gemini-3-pro-image",
-}
+DEFAULT_MODEL_FOR_PROVIDER = routing_defaults()["models_by_provider"]
 
 ENV_KEY_NAMES = {
     "xai": ("XAI_API_KEY",),
@@ -220,7 +147,7 @@ REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 DEFAULT_REPO_SLUG = "DandreYang/local-image-gen"
 UPDATE_CHECK_TIMEOUT = 2
-META_COMMANDS = ("doctor", "update", "studio")
+META_COMMANDS = ("doctor", "update", "studio", "ingest", "export")
 ASPECT_PATTERN = re.compile(
     r"^\s*(?:(?P<w>\d+(?:\.\d+)?)\s*[:/x]\s*(?P<h>\d+(?:\.\d+)?)|(?P<name>[A-Za-z][A-Za-z0-9_-]*))\s*$"
 )
@@ -280,11 +207,29 @@ def catalog_provider(model: Optional[str]) -> Optional[str]:
         if resolved.startswith("grok-imagine"):
             return "grok"
         if resolved.startswith("gpt-image"):
-            return "codex"
+            # New Images API IDs do not prove subscription-tool compatibility.
+            return "openai"
         if resolved.startswith("gemini-") or resolved.startswith("nano-banana"):
             return "antigravity"
         return None
     return str(meta["provider"])
+
+
+def validate_model_route(model: Optional[str], provider: Optional[str] = None) -> None:
+    """Reject unavailable catalog entries before reading credentials or writing."""
+    meta = MODEL_CATALOG.get(model or "")
+    if not meta:
+        return
+    lifecycle = meta.get("lifecycle") or {"status": "active"}
+    status = lifecycle["status"]
+    if status != "active":
+        detail = lifecycle.get("reason") or "This model is unavailable."
+        replacement = lifecycle.get("replacement")
+        suggestion = f" Select {replacement} explicitly." if replacement else ""
+        raise ImageGenError(f"{model} is {status}: {detail}{suggestion}")
+    if provider and provider not in meta.get("providers", []):
+        allowed = ", ".join(meta.get("providers", []))
+        raise ImageGenError(f"{model} is not supported with {provider}; supported providers: {allowed}.")
 
 
 def validate_model_resolution(model: str, resolution: Optional[str]) -> None:
@@ -477,11 +422,9 @@ def map_grok_quality(quality: str, resolution: Optional[str]) -> Tuple[Optional[
 
 
 def map_gemini_image_size(quality: str, resolution: Optional[str]) -> str:
-    if resolution == "4k":
-        return "4K"
-    if resolution == "2k" or quality == "high":
-        return "2K"
-    return "1K"
+    if resolution:
+        return resolution.upper()
+    return "2K" if quality == "high" else "1K"
 
 
 def detect_harness() -> Optional[str]:
@@ -602,6 +545,11 @@ def redact_secrets(text: str) -> str:
     return out
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def http_request(
     url: str,
     *,
@@ -610,11 +558,16 @@ def http_request(
     body: Optional[bytes] = None,
     timeout: int = REQUEST_TIMEOUT,
     expect_json: bool = True,
+    max_response_bytes: Optional[int] = None,
+    allow_redirects: bool = True,
 ) -> Tuple[int, Any, Dict[str, str]]:
     request = urllib.request.Request(url=url, data=body, headers=headers or {}, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
+        open_request = urllib.request.urlopen if allow_redirects else urllib.request.build_opener(_NoRedirect()).open
+        with open_request(request, timeout=timeout) as response:
+            raw = response.read(max_response_bytes + 1) if max_response_bytes is not None else response.read()
+            if max_response_bytes is not None and len(raw) > max_response_bytes:
+                raise ImageGenError("HTTP response exceeds the local byte limit.")
             charset = response.headers.get_content_charset() or "utf-8"
             text = raw.decode(charset, errors="replace")
             header_map = {k.lower(): v for k, v in response.headers.items()}
@@ -626,7 +579,10 @@ def http_request(
     except TimeoutError as exc:
         raise ImageGenError("Request timed out.") from exc
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+        raw_bytes = exc.read(max_response_bytes + 1) if max_response_bytes is not None else exc.read()
+        if max_response_bytes is not None and len(raw_bytes) > max_response_bytes:
+            raise ImageGenError(f"HTTP {exc.code}: response exceeds the local byte limit.") from exc
+        raw = raw_bytes.decode("utf-8", errors="replace")
         raise ImageGenError(f"HTTP {exc.code}: {(raw.strip() or exc.reason)[:800]}") from exc
     except urllib.error.URLError as exc:
         raise ImageGenError(f"Network error: {exc.reason}") from exc
@@ -806,6 +762,7 @@ def doctor_payload(loaded_files: Sequence[Path]) -> Dict[str, Any]:
         "success": True,
         "command": "doctor",
         "version": __version__,
+        "identity": build_identity(package_root(), __version__),
         "cli": "local-image-gen",
         "harness": detect_harness(),
         "install": install,
@@ -1516,7 +1473,6 @@ def build_agy_worker_prompt(
 def build_agy_command(agy: Path, worker_prompt: str) -> List[str]:
     return [
         str(agy),
-        "--dangerously-skip-permissions",
         "--disable-slash-commands",
         "--output-format",
         "json",
@@ -1613,9 +1569,9 @@ def run_antigravity(
             "dry_run": True,
             "provider": "antigravity",
             "auth": "subscription",
-            "model": to_agy_image_model(model),
+            **model_identity(model),
             "endpoint": "agy --print generate_image",
-            "command": command[:7] + ["<prompt>"],
+            "command": command[:-1] + ["<prompt>"],
             "request": {
                 "model_name": to_agy_image_model(model),
                 "aspect_ratio": aspect or "1:1",
@@ -1670,7 +1626,7 @@ def run_antigravity(
         "success": True,
         "provider": "antigravity",
         "auth": "subscription",
-        "model": to_agy_image_model(model),
+        **model_identity(model),
         "image": str(saved),
         "images": [str(saved)],
         "aspect_ratio": aspect,
@@ -1716,8 +1672,6 @@ def build_cursor_command(binary: Path, worker_prompt: str, workspace: Path) -> L
     return [
         str(binary),
         "--print",
-        "--force",
-        "--trust",
         "--output-format",
         "json",
         "--workspace",
@@ -1758,7 +1712,7 @@ def run_cursor(
     worker_prompt = build_cursor_worker_prompt(prompt, aspect, image_size, images, output)
     command = build_cursor_command(binary or Path("cursor-agent"), worker_prompt, output.parent.resolve())
     notes = [
-        "Cursor CLI image gen is Nano Banana Pro. Model/quality flags are best-effort in the worker prompt."
+        "Cursor agent model/quality requests are best-effort. The actual image model is unknown without provider response evidence."
     ]
     if dry_run:
         return {
@@ -1766,9 +1720,9 @@ def run_cursor(
             "dry_run": True,
             "provider": "cursor",
             "auth": "subscription",
-            "model": "gemini-3-pro-image",
+            **model_identity(model),
             "endpoint": "cursor-agent --print GenerateImage",
-            "command": command[:8] + ["<prompt>"],
+            "command": command[:-1] + ["<prompt>"],
             "request": {
                 "aspect_ratio": aspect or "1:1",
                 "image_size": image_size,
@@ -1811,7 +1765,7 @@ def run_cursor(
         "success": True,
         "provider": "cursor",
         "auth": "subscription",
-        "model": "gemini-3-pro-image",
+        **model_identity(model),
         "image": str(saved),
         "images": [str(saved)],
         "aspect_ratio": aspect,
@@ -1977,6 +1931,13 @@ def extract_image_candidates(event_payload: Dict[str, Any]) -> Tuple[List[str], 
     return finals, partials
 
 
+class _CodexImageData(str):
+    def __new__(cls, value: str, model_reported: Optional[str] = None):
+        instance = super().__new__(cls, value)
+        instance.model_reported = model_reported
+        return instance
+
+
 def stream_codex_image(access_token: str, account_id: str, request_body: Dict[str, Any]) -> str:
     headers = {
         "Authorization": f"Bearer {access_token}",
@@ -1995,6 +1956,7 @@ def stream_codex_image(access_token: str, account_id: str, request_body: Dict[st
     finals: List[str] = []
     partials: List[str] = []
     event_lines: List[str] = []
+    reported_models: List[Optional[str]] = []
 
     def consume(lines: Iterable[str]) -> Optional[bool]:
         data_parts = [item[5:].lstrip() for item in lines if item.startswith("data:")]
@@ -2009,6 +1971,17 @@ def stream_codex_image(access_token: str, account_id: str, request_body: Dict[st
             payload = json.loads(payload_text)
         except json.JSONDecodeError:
             return None
+        def image_models(node: Any) -> None:
+            if isinstance(node, dict):
+                reported = node.get("model")
+                if node.get("type") == "image_generation_call" and isinstance(node.get("result"), str) and node["result"].strip():
+                    reported_models.append(reported if isinstance(reported, str) and reported.strip() else None)
+                for value in node.values():
+                    image_models(value)
+            elif isinstance(node, list):
+                for value in node:
+                    image_models(value)
+        image_models(payload)
         more_finals, more_partials = extract_image_candidates(payload)
         finals.extend(more_finals)
         partials.extend(more_partials)
@@ -2045,9 +2018,9 @@ def stream_codex_image(access_token: str, account_id: str, request_body: Dict[st
         raise ImageGenError(f"Cannot reach Codex Responses API: {exc.reason}") from exc
 
     if finals:
-        return finals[-1]
+        return _CodexImageData(finals[-1], reported_models[-1] if reported_models else None)
     if partials:
-        return partials[-1]
+        return _CodexImageData(partials[-1])
     raise ImageGenError("Codex SSE stream ended without image data.")
 
 
@@ -2165,6 +2138,14 @@ def grok_image_payload(
     return payload
 
 
+def model_identity(requested: str, response: Any = None, *, response_key: str = "model") -> Dict[str, Any]:
+    reported = response.get(response_key) if isinstance(response, dict) else None
+    if not isinstance(reported, str) or not reported.strip():
+        reported = None
+    return {"model": requested, "model_semantics": "requested_legacy", "model_requested": requested,
+            "model_reported": reported, "model_evidence": "provider_response" if reported else "unknown"}
+
+
 def run_grok(
     prompt: str,
     model: str,
@@ -2188,7 +2169,7 @@ def run_grok(
             "dry_run": True,
             "provider": "grok",
             "auth": auth_mode,
-            "model": model,
+            **model_identity(model),
             "endpoint": endpoint,
             "request": {k: v for k, v in payload.items() if k not in {"image", "images"}},
             "images": list(images),
@@ -2214,7 +2195,7 @@ def run_grok(
         "success": True,
         "provider": "grok",
         "auth": auth_mode,
-        "model": model,
+        **model_identity(model, body),
         "image": str(saved[0]),
         "images": [str(path) for path in saved],
         "aspect_ratio": aspect,
@@ -2235,6 +2216,8 @@ def run_codex(
     dry_run: bool,
     requested_aspect: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if canonical_model(model) == codex_images.MODEL_SELECTOR:
+        return run_codex_native(prompt, size, quality, images, output, overwrite, dry_run, requested_aspect)
     request_body = build_codex_request(prompt, model, size, quality, images)
     if dry_run:
         return {
@@ -2242,7 +2225,7 @@ def run_codex(
             "dry_run": True,
             "provider": "codex",
             "auth": "subscription",
-            "model": model,
+            **model_identity(model),
             "endpoint": CODEX_RESPONSES_ENDPOINT,
             "experimental": True,
             "request": {
@@ -2255,6 +2238,7 @@ def run_codex(
         }
     access, account_id, auth_mode = refresh_codex_auth()
     image_b64 = stream_codex_image(access, account_id, request_body)
+    codex_response = {"model": getattr(image_b64, "model_reported", None)}
     saved = unique_output_path(output, overwrite)
     save_b64_image(image_b64, saved)
     write_job_receipt(
@@ -2263,7 +2247,7 @@ def run_codex(
             "provider": "codex",
             "auth": auth_mode,
             "experimental": True,
-            "model": model,
+            **model_identity(model, codex_response),
             "image": str(saved),
             "images": [str(saved)],
             "aspect_ratio": requested_aspect,
@@ -2279,11 +2263,92 @@ def run_codex(
         "provider": "codex",
         "auth": auth_mode,
         "experimental": True,
-        "model": model,
+        **model_identity(model, codex_response),
         "image": str(saved),
         "images": [str(saved)],
         "size": size,
         "quality": quality,
+    }
+
+
+def run_codex_native(
+    prompt: str,
+    size: str,
+    quality: str,
+    images: Sequence[str],
+    output: Path,
+    overwrite: bool,
+    dry_run: bool,
+    requested_aspect: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Call the fixed OAuth Images endpoint using the provider's default model."""
+    if len(images) > codex_images.MAX_REFERENCE_IMAGES:
+        raise ImageGenError("Codex Images accepts at most 5 reference images.")
+    endpoint = f"{codex_images.BASE_URL}/images/{'edits' if images else 'generations'}"
+    identity = {
+        "model_selection": "provider_default", "model_wire": codex_images.WIRE_MODEL,
+        "model_display_name": MODEL_CATALOG.get(codex_images.MODEL_SELECTOR, {}).get("display_name"),
+        "model_transport": "codex_images", "image_family": codex_images.IMAGE_FAMILY,
+        "image_family_evidence": "official_announcement", "real_generation_verified": False,
+    }
+    if dry_run:
+        return {
+            "success": True, "dry_run": True, "provider": "codex", "auth": "subscription",
+            **model_identity(codex_images.MODEL_SELECTOR), **identity,
+            "endpoint": endpoint, "experimental": True,
+            "selection_mode": "provider_default", "wire_model": codex_images.WIRE_MODEL,
+            "request": codex_images.build_request(prompt, size, quality, []),
+            "image_count": len(images), "reference_data_omitted": bool(images),
+            "output": str(output),
+        }
+    # Resolve login before reading any explicit reference or making its HTTP GET.
+    access, account_id, auth_mode = refresh_codex_auth()
+    references = []
+    reference_bytes = 0
+    for source in images:
+        reference = load_interactions_reference(
+            source, codex_images.MAX_IMAGE_BYTES - reference_bytes, route_label="Codex Images",
+        )
+        references.append(reference)
+        reference_bytes += len(reference[0])
+    try:
+        body = codex_images.build_request(prompt, size, quality, references)
+    except codex_images.CodexImagesError as exc:
+        raise ImageGenError(str(exc)) from exc
+    try:
+        _, payload, response_headers = http_request(
+            endpoint,
+            headers={
+                "Authorization": f"Bearer {access}", "ChatGPT-Account-ID": account_id,
+                "Content-Type": "application/json", "Accept": "application/json",
+                "originator": "codex_cli_rs", "User-Agent": "codex_cli_rs/0.0.0",
+                "x-codex-image-turn-id": str(uuid.uuid4()),
+            },
+            body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            max_response_bytes=codex_images.MAX_RESPONSE_BYTES, allow_redirects=False,
+        )
+    except (OSError, http.client.HTTPException) as exc:
+        raise ImageGenError(f"Cannot read Codex Images response: {exc}") from exc
+    try:
+        data, details, reported = codex_images.parse_response(payload)
+    except codex_images.CodexImagesError as exc:
+        raise ImageGenError(str(exc)) from exc
+    allowed_aspects = [value for value in (requested_aspect, aspect_from_size(size) if size != "auto" else None) if value]
+    if allowed_aspects and not any(dimensions_match_aspect(details["actual_width"], details["actual_height"], aspect) for aspect in allowed_aspects):
+        raise ImageGenError(
+            f"Codex Images returned {details['actual_width']}x{details['actual_height']} "
+            f"instead of requested aspect {' or '.join(allowed_aspects)}; the image was not saved."
+        )
+    saved, save_notes = save_interactions_image(data, output, overwrite, details["suffix"], route_label="Codex Images")
+    return {
+        "success": True, "provider": "codex", "auth": auth_mode, "experimental": True,
+        **model_identity(codex_images.MODEL_SELECTOR, {"model": reported}), **identity,
+        "endpoint": endpoint, "image_request_id": response_headers.get("x-codex-imagegen-request-id"),
+        "image": str(saved), "images": [str(saved)], "aspect_ratio": requested_aspect,
+        "size": size, "quality": quality,
+        "actual_width": details["actual_width"], "actual_height": details["actual_height"],
+        "actual_mime": details["actual_mime"], "validation_level": "bounded_headers_and_container",
+        "notes": save_notes,
     }
 
 
@@ -2300,6 +2365,8 @@ def extract_gemini_images(payload: Any) -> List[Tuple[str, str]]:
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
+            if node.get("thought") is True:
+                return
             inline = node.get("inlineData") or node.get("inline_data")
             if isinstance(inline, dict) and isinstance(inline.get("data"), str) and len(inline["data"]) > 100:
                 mime = str(inline.get("mimeType") or inline.get("mime_type") or "image/png")
@@ -2315,6 +2382,152 @@ def extract_gemini_images(payload: Any) -> List[Tuple[str, str]]:
     return found
 
 
+def load_interactions_reference(source: str, max_bytes: int, *, route_label: str = "Nano Banana 2.1") -> Tuple[bytes, str]:
+    """Read one explicit reference with a remaining aggregate byte budget."""
+    if max_bytes < 1:
+        raise ImageGenError(f"{route_label} references exceed the cumulative local byte limit.")
+    text = source.strip()
+    try:
+        if text.lower().startswith("data:"):
+            if len(text) > max_bytes * 3 + 1024:
+                raise ImageGenError(f"{route_label} reference exceeds the local byte limit.")
+            match = re.fullmatch(r"data:([^;,]+)?(;base64)?,(.*)", text, flags=re.DOTALL | re.IGNORECASE)
+            if not match:
+                raise ImageGenError("Invalid reference data URL.")
+            encoded = match.group(3)
+            if match.group(2):
+                if len(encoded) > ((max_bytes + 2) // 3) * 4:
+                    raise ImageGenError(f"{route_label} reference exceeds the local byte limit.")
+                data = base64.b64decode(encoded, validate=True)
+            else:
+                data = urllib.parse.unquote_to_bytes(encoded)
+        elif text.lower().startswith(("http://", "https://")):
+            _, data, _ = http_request(
+                text, method="GET", expect_json=False,
+                headers={"User-Agent": "local-image-gen/1.0", "Accept": "image/*"},
+                max_response_bytes=max_bytes,
+            )
+        else:
+            path = Path(os.path.expandvars(os.path.expanduser(text)))
+            fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ImageGenError(f"{route_label} reference must be a regular image file.")
+                with os.fdopen(fd, "rb") as handle:
+                    fd = -1
+                    data = handle.read(max_bytes + 1)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        if len(data) > max_bytes:
+            raise ImageGenError(f"{route_label} references exceed the cumulative local byte limit.")
+        details = gemini_interactions.inspect_image(data)
+    except (OSError, ValueError, binascii.Error) as exc:
+        detail = str(exc).replace("Gemini Interactions", "Codex Images") if route_label == "Codex Images" else str(exc)
+        raise ImageGenError(f"Cannot read {route_label} reference: {detail}") from exc
+    return data, details["actual_mime"]
+
+
+def save_interactions_image(data: bytes, output: Path, overwrite: bool, suffix: str, *, route_label: str = "Gemini Interactions") -> Tuple[Path, List[str]]:
+    """Commit already-validated response bytes without exposing a partial image."""
+    target = output.with_suffix(suffix)
+    temporary: Optional[Path] = None
+    primary_error: Optional[OSError] = None
+    cleanup_error: Optional[OSError] = None
+    try:
+        target = unique_output_path(target, overwrite)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        prefix = ".codex-image-" if route_label == "Codex Images" else ".gemini-image-"
+        fd, name = tempfile.mkstemp(prefix=prefix, suffix=".part", dir=str(target.parent))
+        temporary = Path(name)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if overwrite:
+            os.replace(str(temporary), str(target))
+        else:
+            os.link(str(temporary), str(target))
+    except OSError as exc:
+        primary_error = exc
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as exc:
+                cleanup_error = exc
+    if primary_error:
+        detail = f"; temporary cleanup also failed: {cleanup_error}" if cleanup_error else ""
+        raise ImageGenError(f"Cannot save {route_label} image: {primary_error}{detail}") from primary_error
+    notes = [f"Image saved to {target}; temporary cleanup failed for {temporary}: {cleanup_error}"] if cleanup_error else []
+    return target, notes
+
+
+def run_gemini_interactions(
+    prompt: str,
+    model: str,
+    aspect: Optional[str],
+    image_size: str,
+    images: Sequence[str],
+    api_key: Optional[str],
+    output: Path,
+    overwrite: bool,
+    dry_run: bool,
+    base_url: Optional[str],
+) -> Dict[str, Any]:
+    endpoint = f"{(base_url or GEMINI_API_BASE).rstrip('/')}/interactions"
+    if not dry_run and not api_key:
+        raise ImageGenError("Gemini API key is missing.")
+    max_references = provider_capability("gemini", model).get("max_reference_images")
+    if isinstance(max_references, int) and len(images) > max_references:
+        raise ImageGenError(f"{model} accepts at most {max_references} reference images.")
+    references = []
+    reference_bytes = 0
+    if not dry_run:
+        for source in images:
+            reference = load_interactions_reference(source, gemini_interactions.artifact_ops.MAX_BYTES - reference_bytes)
+            references.append(reference)
+            reference_bytes += len(reference[0])
+    try:
+        body = gemini_interactions.build_request(prompt, model, aspect, image_size, references)
+    except gemini_interactions.InteractionsError as exc:
+        raise ImageGenError(str(exc)) from exc
+    if dry_run:
+        return {
+            "success": True, "dry_run": True, "provider": "gemini", "auth": "api_key",
+            **model_identity(model), "endpoint": endpoint,
+            "request": body, "api_revision": gemini_interactions.API_REVISION,
+            "image_count": len(images), "reference_data_omitted": bool(images),
+            "output": str(output),
+        }
+    _, payload, _ = http_request(
+        endpoint,
+        headers={"Content-Type": "application/json", "Accept": "application/json",
+                 "x-goog-api-key": api_key, "Api-Revision": gemini_interactions.API_REVISION},
+        body=json.dumps(body).encode("utf-8"),
+        max_response_bytes=gemini_interactions.MAX_RESPONSE_BYTES,
+    )
+    try:
+        data, details, reported = gemini_interactions.parse_response(payload, model)
+    except gemini_interactions.InteractionsError as exc:
+        raise ImageGenError(str(exc)) from exc
+    if aspect and not dimensions_match_aspect(details["actual_width"], details["actual_height"], aspect):
+        raise ImageGenError(
+            f"Gemini Interactions returned {details['actual_width']}x{details['actual_height']} "
+            f"instead of requested aspect {aspect}; the image was not saved."
+        )
+    saved, save_notes = save_interactions_image(data, output, overwrite, details["suffix"])
+    return {
+        "success": True, "provider": "gemini", "auth": "api_key",
+        **model_identity(model, {"model": reported}),
+        "image": str(saved), "images": [str(saved)],
+        "aspect_ratio": aspect, "resolution": image_size.lower(),
+        "actual_width": details["actual_width"], "actual_height": details["actual_height"],
+        "actual_mime": details["actual_mime"], "validation_level": "bounded_headers_and_container",
+        "notes": save_notes,
+    }
+
+
 def run_gemini(
     prompt: str,
     model: str,
@@ -2327,6 +2540,11 @@ def run_gemini(
     dry_run: bool,
     base_url: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if canonical_model(model) == gemini_interactions.MODEL:
+        return run_gemini_interactions(
+            prompt, gemini_interactions.MODEL, aspect, image_size, images,
+            api_key, output, overwrite, dry_run, base_url,
+        )
     generation_config = {
         "responseModalities": ["TEXT", "IMAGE"],
         "imageConfig": {"aspectRatio": aspect or "1:1", "imageSize": image_size},
@@ -2339,7 +2557,7 @@ def run_gemini(
             "dry_run": True,
             "provider": "gemini",
             "auth": "api_key",
-            "model": model,
+            **model_identity(model),
             "endpoint": f"{api_root}/models/{model}:generateContent",
             "request": {"generationConfig": generation_config, "image_count": len(images)},
             "output": str(output),
@@ -2375,7 +2593,7 @@ def run_gemini(
         "success": True,
         "provider": "gemini",
         "auth": "api_key",
-        "model": model,
+        **model_identity(model, payload, response_key="modelVersion"),
         "image": str(saved[0]),
         "images": [str(path) for path in saved],
         "aspect_ratio": aspect,
@@ -2417,7 +2635,7 @@ def run_openai_compat(
             "dry_run": True,
             "provider": provider,
             "auth": "api_key",
-            "model": model,
+            **model_identity(model),
             "endpoint": endpoint,
             "request": request,
             "images": list(images),
@@ -2480,7 +2698,7 @@ def run_openai_compat(
         "success": True,
         "provider": provider,
         "auth": "api_key",
-        "model": model,
+        **model_identity(model, response),
         "image": str(saved[0]),
         "images": [str(path) for path in saved],
         "size": size,
@@ -2563,17 +2781,19 @@ def list_models_payload() -> List[Dict[str, Any]]:
             {
                 "model": model,
                 "provider": meta["provider"],
+                "providers": list(meta.get("providers") or ()),
                 "aliases": list(meta.get("aliases") or ()),
                 "resolutions": list(meta.get("resolutions") or ()),
                 "qualities": list(meta.get("qualities") or ()),
+                **provider_capability(str(meta["provider"]), model),
             }
         )
     return rows
 
 
 def choose_auto_provider(model: Optional[str], loaded_files: Sequence[Path]) -> str:
+    validate_model_route(canonical_model(model))
     hinted = catalog_provider(model)
-    harness = detect_harness()
     status = {row["provider"]: row for row in list_provider_status(loaded_files)}
 
     def usable(name: str) -> bool:
@@ -2591,28 +2811,29 @@ def choose_auto_provider(model: Optional[str], loaded_files: Sequence[Path]) -> 
             return "xai"
         raise ImageGenError("This Grok Imagine model needs `grok login` or XAI_API_KEY.")
     if hinted == "codex":
+        allowed = MODEL_CATALOG.get(canonical_model(model) or "", {}).get("providers") or ("codex", "openai")
         if usable("codex"):
             return "codex"
+        if "openai" in allowed and usable("openai"):
+            return "openai"
+        if "openai" not in allowed:
+            raise ImageGenError("The Codex native default requires `codex auth login` and cannot use an API-key provider.")
+        raise ImageGenError("This gpt-image model needs `codex auth login` or OPENAI_API_KEY.")
+    if hinted == "openai":
         if usable("openai"):
             return "openai"
-        raise ImageGenError("This gpt-image model needs `codex auth login` or OPENAI_API_KEY.")
+        raise ImageGenError("This image model requires the official OpenAI Images API and OPENAI_API_KEY; Codex compatibility is unverified.")
     if hinted in {"gemini", "antigravity", "cursor"}:
-        if usable("antigravity"):
-            return "antigravity"
-        if usable("cursor"):
-            return "cursor"
         if usable("gemini"):
             return "gemini"
         raise ImageGenError(
-            "This Nano Banana model needs Antigravity CLI (`agy`), Cursor CLI (`cursor-agent login`), or GEMINI_API_KEY."
+            "This Nano Banana model needs GEMINI_API_KEY. Agent routes require an explicit provider and --experimental-agent."
         )
-    if harness and usable(harness):
-        return harness
     for name in AUTO_PROVIDER_ORDER:
         if usable(name):
             return name
     raise ImageGenError(
-        "No image backend is available. Login with grok, Codex, Antigravity (`agy`), or Cursor (`cursor-agent login`), or set an API key. Run --list-providers."
+        "No eligible image backend is available. Login with grok or Codex, or set an API key. Run --list-providers. Agent routes require an explicit provider and --experimental-agent."
     )
 
 
@@ -2757,7 +2978,11 @@ def invoke_optimize_model(
     user: str,
     model_override: Optional[str] = None,
 ) -> Tuple[str, str]:
-    backend = resolve_optimize_token(backend)
+    try:
+        backend = resolve_optimize_token(backend)
+    except ImageGenError as exc:
+        exc.model_calls = 0
+        raise
     provider = backend["provider"]
     preferred = preferred_text_backends(family)[0]
     model = default_text_model(
@@ -2812,13 +3037,42 @@ def invoke_optimize_model(
     return extract_gemini_text(payload), model
 
 
+class _TrackedPromptCompileResult(PromptCompileResult):
+    def __init__(self, *args: Any, attempt_meta: Dict[str, Any], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.attempt_meta = attempt_meta
+
+    def as_dict(self) -> Dict[str, Any]:
+        payload = super().as_dict()
+        payload["optimize"].update(self.attempt_meta)
+        return payload
+
+
 def compile_job_prompt(
     args: argparse.Namespace,
     provider: str,
     aspect: Optional[str],
     images: Sequence[str],
     loaded_files: Sequence[Path],
+    *,
+    allow_fallback: Optional[bool] = None,
 ) -> PromptCompileResult:
+    attempted_backends: List[str] = []
+    calls = 0
+    allow_fallback = bool(getattr(args, "allow_fallback", False)) if allow_fallback is None else bool(allow_fallback)
+
+    def attempt_meta() -> Dict[str, Any]:
+        return {"attempted_backends": list(attempted_backends), "calls": calls,
+                "attempts": len(attempted_backends), "allow_fallback": allow_fallback}
+
+    def result(*values: Any, **options: Any) -> PromptCompileResult:
+        return _TrackedPromptCompileResult(*values, attempt_meta=attempt_meta(), **options)
+
+    def failed(message: str) -> ImageGenError:
+        error = ImageGenError(message)
+        error.extra = {**attempt_meta(), "prompt": {"optimize": attempt_meta()}}
+        return error
+
     original = str(args.prompt).strip()
     profile = getattr(args, "prompt_profile", None)
     optimize_mode = getattr(args, "optimize", "off") or "off"
@@ -2847,7 +3101,7 @@ def compile_job_prompt(
         skipped = None
     if not should:
         used = original if raw else fallback_prompt(original, profile, aspect, family)
-        return PromptCompileResult(
+        return result(
             original,
             used,
             profile=None if raw else profile,
@@ -2866,15 +3120,18 @@ def compile_job_prompt(
         image_provider=provider,
         base_override=getattr(args, "base_url", None),
     )
+    if not allow_fallback:
+        preferred_provider = preferred_text_backends(family)[0]
+        backends = [backend for backend in backends if backend["provider"] == preferred_provider][:1]
     if not backends:
         if optimize_mode == "on":
-            raise ImageGenError(
+            raise failed(
                 "--optimize on needs a text backend: grok login / XAI_API_KEY, "
                 "OPENAI_API_KEY, or GEMINI_API_KEY. It will not launch agy or cursor-agent."
             )
         notes.append("Skipped --optimize auto; no family-matched text backend is available.")
         used = fallback_prompt(original, profile, aspect, family)
-        return PromptCompileResult(
+        return result(
             original,
             used,
             profile=profile,
@@ -2905,19 +3162,22 @@ def compile_job_prompt(
             notes.append(
                 f"Optimize trying {backend['provider']} text; preferred family backend is {preferred}."
             )
+        attempted_backends.append(backend["provider"])
         try:
             raw_text, model = invoke_optimize_model(
                 backend, family, system, user, getattr(args, "optimize_model", None)
             )
         except ImageGenError as exc:
+            calls += getattr(exc, "model_calls", 1)
             last_error = redact_secrets(str(exc))
             last_model = None
             notes.append(f"{backend['provider']} optimize failed: {last_error}")
             continue
+        calls += 1
         last_model = model
         compiled = sanitize_optimized_prompt(raw_text)
         if compiled:
-            return PromptCompileResult(
+            return result(
                 original,
                 compiled,
                 profile=profile,
@@ -2934,10 +3194,10 @@ def compile_job_prompt(
         notes.append(f"{backend['provider']} optimize returned unusable text.")
 
     if optimize_mode == "on":
-        raise ImageGenError(f"Prompt optimize failed: {last_error or 'no usable text'}")
+        raise failed(f"Prompt optimize failed: {last_error or 'no usable text'}")
     notes.append(f"Skipped --optimize auto after text-model errors: {last_error or 'no usable text'}")
     used = fallback_prompt(original, profile, aspect, family)
-    return PromptCompileResult(
+    return result(
         original,
         used,
         profile=profile,
@@ -2990,7 +3250,9 @@ def write_aspect_fail_receipt(
         return None
     existing = read_sidecar(path)
     receipt = {
+        **model_identity(str(existing.get("model_requested") or existing.get("model") or "")),
         **existing,
+        **actual_image_metadata(path),
         "schema": 1,
         "ok": False,
         "created_at": existing.get("created_at") or utc_now_iso(),
@@ -3003,8 +3265,18 @@ def write_aspect_fail_receipt(
         "version": __version__,
     }
     sidecar = path.with_suffix(".json")
-    sidecar.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(sidecar, receipt)
     return sidecar
+
+
+def actual_image_metadata(path: Path) -> Dict[str, Any]:
+    try:
+        width, height = read_image_dimensions(path)
+    except (ImageGenError, OSError):
+        width = height = None
+    suffix = image_suffix_from_magic(path)
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}.get(suffix)
+    return {"actual_width": width, "actual_height": height, "actual_mime": mime}
 
 
 def write_job_receipt(result: Dict[str, Any]) -> Optional[Path]:
@@ -3024,7 +3296,14 @@ def write_job_receipt(result: Dict[str, Any]) -> Optional[Path]:
             "image": path.name,
             "provider": result.get("provider"),
             "auth": result.get("auth"),
-            "model": result.get("model"),
+            **model_identity(str(result.get("model_requested") or result.get("model") or "")),
+            "model_reported": result.get("model_reported") if result.get("model_evidence") == "provider_response" else None,
+            "model_evidence": "provider_response" if result.get("model_evidence") == "provider_response" and result.get("model_reported") else "unknown",
+            **{key: result[key] for key in (
+                "model_selection", "model_wire", "model_display_name", "model_transport", "image_family",
+                "image_family_evidence", "real_generation_verified", "validation_level", "image_request_id",
+            ) if key in result},
+            **actual_image_metadata(path),
             "aspect_ratio": result.get("aspect_ratio"),
             "size": result.get("size"),
             "quality": result.get("quality"),
@@ -3035,7 +3314,7 @@ def write_job_receipt(result: Dict[str, Any]) -> Optional[Path]:
             "version": __version__,
         }
         sidecar = path.with_suffix(".json")
-        sidecar.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_json(sidecar, receipt)
         written = sidecar
     if written:
         result["receipt"] = str(written)
@@ -3048,6 +3327,12 @@ def attach_prompt_meta(
     workspace: Optional[Path],
     notes: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
+    requested = str(result.get("model_requested") or result.get("model") or "")
+    for key, value in model_identity(requested).items():
+        result.setdefault(key, value)
+    result["identity"] = build_identity(package_root(), __version__)
+    if not result.get("dry_run") and result.get("image"):
+        result.update(actual_image_metadata(Path(str(result["image"]))))
     result["prompt_original"] = compiled.original
     result["prompt_used"] = compiled.used
     result["prompt"] = compiled.as_dict()
@@ -3062,6 +3347,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     if tokens and tokens[0] in META_COMMANDS:
         command = tokens[0]
         tokens = tokens[1:]
+    if command in {"ingest", "export"}:
+        return parse_artifact_args(command, tokens)
     if command == "update":
         return parse_update_args(tokens)
     if command == "doctor":
@@ -3069,6 +3356,47 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     if command == "studio":
         return parse_studio_args(tokens)
     return parse_job_args(tokens)
+
+
+def parse_artifact_args(command: str, argv: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog=f"local-image-gen {command}", description="Local image processing; model_calls=0.")
+    parser.add_argument("source", type=Path)
+    if command == "ingest":
+        parser.add_argument("--source-tool", default="external")
+        parser.add_argument("--model-requested", default="")
+        parser.add_argument("--out-dir", type=Path, required=True)
+    else:
+        parser.add_argument("-o", "--output", type=Path, required=True)
+        parser.add_argument("--width", type=int, required=True)
+        parser.add_argument("--height", type=int, required=True)
+        parser.add_argument("--format", choices=("png", "jpeg", "webp"), default="png")
+        parser.add_argument("--fit", choices=("contain", "cover"), default="contain")
+        parser.add_argument("--background", default="transparent")
+        parser.add_argument("--quality", type=int, default=92)
+        parser.add_argument("--focus-x", type=float, default=.5)
+        parser.add_argument("--focus-y", type=float, default=.5)
+        parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args(list(argv))
+    args.command = command
+    return args
+
+
+def run_artifact_command(args: argparse.Namespace) -> int:
+    from artifact_ops import ArtifactError, export_artifact, ingest_artifact
+    try:
+        if args.command == "ingest":
+            result = ingest_artifact(args.source.expanduser(), args.out_dir.expanduser(),
+                                     source_tool=args.source_tool, requested_model=args.model_requested)
+        else:
+            result = export_artifact(args.source.expanduser(), args.output.expanduser(), width=args.width,
+                                     height=args.height, format=args.format, fit=args.fit, background=args.background,
+                                     quality=args.quality, focus_x=args.focus_x, focus_y=args.focus_y,
+                                     overwrite=args.overwrite)
+    except ArtifactError as exc:
+        print_json({"success": False, "code": exc.code, "error": redact_secrets(str(exc)), "model_calls": 0})
+        return 1
+    print_json(result)
+    return 0
 
 
 def parse_update_args(argv: Sequence[str]) -> argparse.Namespace:
@@ -3560,6 +3888,8 @@ def parse_job_args(argv: Sequence[str]) -> argparse.Namespace:
             "  local-image-gen studio --lan --daemon\n"
             "  local-image-gen studio --stop     Stop a detached Studio\n"
             "  local-image-gen studio --report --days 7\n"
+            "  local-image-gen ingest image.png --out-dir ./library\n"
+            "  local-image-gen export image.png -o exact.png --width 1200 --height 800\n"
         ),
     )
     parser.add_argument("--version", action="version", version=f"local-image-gen {__version__}")
@@ -3581,6 +3911,8 @@ def parse_job_args(argv: Sequence[str]) -> argparse.Namespace:
         default="off",
         help="Compile the prompt for the target image family. Default off. auto rewrites short/generic prompts and remaps a prompt written for a different family.",
     )
+    parser.add_argument("--allow-fallback", action="store_true", help="Allow prompt optimization to try another text provider after failure.")
+    parser.add_argument("--experimental-agent", action="store_true", help="Explicitly opt into agy/Cursor agent execution under host permission controls.")
     parser.add_argument("--optimize-model", help="Override the text model used by --optimize.")
     parser.add_argument("--provider", choices=PROVIDERS, default="auto")
     parser.add_argument("--model", help="Image model id or alias.")
@@ -3663,12 +3995,17 @@ def prepare_output(args: argparse.Namespace) -> Tuple[Path, Optional[Path]]:
 
 
 def run_job(args: argparse.Namespace) -> Dict[str, Any]:
-    loaded_files = env_search_files(args.api_key_file)
+    requested_provider = PROVIDER_ALIASES.get(args.provider, args.provider)
     model = canonical_model(args.model)
+    validate_model_route(model, requested_provider if requested_provider != "auto" else None)
+    if requested_provider in {"antigravity", "cursor"} and not getattr(args, "experimental_agent", False):
+        raise ImageGenError("Agent providers require an explicit --experimental-agent opt-in and host permission controls.")
+    loaded_files = env_search_files(args.api_key_file)
     provider = resolve_provider(args.provider, model, loaded_files)
     if not model:
         model = DEFAULT_MODEL_FOR_PROVIDER.get(provider, "grok-imagine-image-2.0")
         model = canonical_model(model) or model
+    validate_model_route(model, provider)
     validate_model_resolution(model, args.resolution)
 
     aspect = normalize_aspect(args.aspect_ratio) if args.aspect_ratio else None
@@ -3677,9 +4014,32 @@ def run_job(args: argparse.Namespace) -> Dict[str, Any]:
     if not aspect and not args.size:
         aspect = "1:1"
 
-    notes: List[str] = []
-    output, workspace = prepare_output(args)
+    capability = provider_capability(provider, model)
+    allowed_aspects = capability.get("aspects") or []
+    if provider == "gemini" and aspect and allowed_aspects and aspect not in allowed_aspects:
+        raise ImageGenError(f"{model} does not support aspect ratio {aspect}; supported: {', '.join(allowed_aspects)}.")
     images = list(args.images or [])
+    max_outputs = capability.get("max_outputs_per_call")
+    # Unknown explicit API models remain routable; do not silently drop n on single-output transports.
+    if provider in {"codex", "gemini", "antigravity", "cursor"}:
+        max_outputs = 1
+    if max_outputs is not None and args.n > max_outputs:
+        raise ImageGenError(f"{provider} accepts at most {max_outputs} output(s) per call in this implementation.")
+    max_references = capability.get("max_reference_images")
+    if max_references is not None and len(images) > max_references:
+        raise ImageGenError(f"{provider} accepts at most {max_references} reference images.")
+
+    notes: List[str] = []
+    image_size = ""
+    if provider in {"gemini", "antigravity", "cursor"}:
+        image_size = map_gemini_image_size(args.quality, args.resolution)
+        supported_resolutions = capability.get("resolutions") or []
+        if supported_resolutions and image_size.lower() not in supported_resolutions:
+            # Quality is not a native Gemini image option. Its convenience size
+            # mapping must never exceed the selected model's supported sizes.
+            mapped_size = image_size
+            image_size = supported_resolutions[0].upper()
+            notes.append(f"{model} does not expose a quality setting; its {mapped_size} convenience mapping is unavailable, so requested {image_size}.")
     mask = getattr(args, "mask", None)
     if mask and provider != "openai":
         raise ImageGenError("--mask is only supported with --provider openai.")
@@ -3690,6 +4050,7 @@ def run_job(args: argparse.Namespace) -> Dict[str, Any]:
             f"Grok Imagine accepts at most {GROK_MAX_REFERENCE_IMAGES} reference images."
         )
 
+    output, workspace = prepare_output(args)
     compiled = compile_job_prompt(args, provider, aspect, images, loaded_files)
     prompt = compiled.used
 
@@ -3728,9 +4089,11 @@ def run_job(args: argparse.Namespace) -> Dict[str, Any]:
         if not (codex_auth_available() or args.dry_run):
             raise ImageGenError(f"Missing {CODEX_AUTH_PATH}. Run: codex auth login")
         size = nearest_codex_size(aspect, args.size)
-        quality = "high" if args.quality == "auto" and args.resolution in {"2k", "4k"} else args.quality
-        if quality == "auto":
-            quality = "medium"
+        quality = args.quality
+        if model != codex_images.MODEL_SELECTOR:
+            quality = "high" if args.quality == "auto" and args.resolution in {"2k", "4k"} else args.quality
+            if quality == "auto":
+                quality = "medium"
         return attach_prompt_meta(
             run_codex(
                 prompt, model, size, quality, images, output, args.overwrite, args.dry_run, aspect
@@ -3741,7 +4104,6 @@ def run_job(args: argparse.Namespace) -> Dict[str, Any]:
         )
 
     if provider == "antigravity":
-        image_size = map_gemini_image_size(args.quality, args.resolution)
         return attach_prompt_meta(
             run_antigravity(
                 prompt,
@@ -3759,7 +4121,6 @@ def run_job(args: argparse.Namespace) -> Dict[str, Any]:
         )
 
     if provider == "cursor":
-        image_size = map_gemini_image_size(args.quality, args.resolution)
         return attach_prompt_meta(
             run_cursor(
                 prompt,
@@ -3777,7 +4138,6 @@ def run_job(args: argparse.Namespace) -> Dict[str, Any]:
         )
 
     if provider == "gemini":
-        image_size = map_gemini_image_size(args.quality, args.resolution)
         api_key = first_env(ENV_KEY_NAMES["gemini"], loaded_files)
         if not api_key and not args.dry_run:
             raise ImageGenError(
@@ -3857,8 +4217,10 @@ def run_job(args: argparse.Namespace) -> Dict[str, Any]:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
-    loaded_files = env_search_files(getattr(args, "api_key_file", None))
+    if getattr(args, "command", None) in {"ingest", "export"}:
+        return run_artifact_command(args)
     if args.list_providers:
+        loaded_files = env_search_files(getattr(args, "api_key_file", None))
         print_json(
             {
                 "success": True,
@@ -3884,12 +4246,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stderr.write(str(exc) + "\n")
             return 1
     if args.doctor:
+        loaded_files = env_search_files(getattr(args, "api_key_file", None))
         print_json(doctor_payload(loaded_files))
         return 0
     try:
         result = run_job(args)
     except ImageGenError as exc:
-        fail(str(exc))
+        fail(str(exc), extra=getattr(exc, "extra", None))
         return 1
     print_json(result)
     return 0
@@ -3899,4 +4262,4 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except ImageGenError as exc:
-        fail(str(exc))
+        fail(str(exc), extra=getattr(exc, "extra", None))

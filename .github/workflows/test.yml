@@ -5,6 +5,9 @@ on:
     branches: [main, "prototype/**"]
   pull_request:
 
+env:
+  LOCAL_IMAGE_GEN_SKIP_UPDATE_CHECK: "1"
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -64,6 +67,22 @@ jobs:
       - name: Generated local client is current
         working-directory: .
         run: git diff --exit-code -- studio/client
+
+  local-artifacts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements-artifacts.txt
+      - name: Exact local exports and ingest, without provider calls
+        env:
+          LOCAL_IMAGE_GEN_OUTPUTS: ${{ runner.temp }}/local-image-gen-artifacts
+          LOCAL_IMAGE_GEN_SKIP_UPDATE_CHECK: "1"
+        run: |
+          python -m unittest discover -s tests -p test_artifact_ops.py
+          python -m unittest discover -s tests -p test_core_delivery_regressions.py
 
   cross-platform:
     name: cross-platform (${{ matrix.os }})

@@ -203,7 +203,7 @@ class JobPromptTests(unittest.TestCase):
             "xiaohongshu",
             "主风格",
             [],
-            images=["ref.png"],
+            images=["ref.png"], reference_roles=["identity"],
         )
         self.assertIn("春季公开课：把一次咨询做成长期服务", text)
         self.assertIn("必须入画", text)
@@ -291,7 +291,7 @@ class LookBackendTests(unittest.TestCase):
             ), patch.object(director_mod, "data_url_for_look", return_value="data:image/png;base64,QQ=="), patch.object(
                 director_mod.cli, "http_request", side_effect=fake_http
             ):
-                result = look_at_image(path, draft="终稿", brief="封面")
+                result = look_at_image(path, draft="终稿", brief="封面", allow_fallback=True)
         self.assertTrue(result["looked"])
         self.assertEqual(result["backend"], "gemini")
         self.assertIn("副标题", result["issues"][0]["detail"])

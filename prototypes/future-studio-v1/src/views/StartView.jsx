@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { CaretDown, Plus, SlidersHorizontal, X } from "@phosphor-icons/react";
 import { Header } from "../components/Header.jsx";
 import { StageLabel } from "../components/StageLabel.jsx";
+import { TechSelect } from "../components/TechSelect.jsx";
 import { ControlStrip } from "../components/ControlStrip.jsx";
 import { ConnectPanel } from "../components/ConnectPanel.jsx";
 import { DEFAULT_PROMPT } from "../studio-helpers.js";
@@ -12,6 +13,8 @@ export function StartView({
   setPrompt,
   references,
   referenceUrls,
+  referenceRoles,
+  onReferenceRole,
   onAddReferences,
   onRemoveReference,
   settings,
@@ -91,6 +94,7 @@ export function StartView({
               <figure key={`${file.name}:${file.lastModified}:${index}`}>
                 <img src={referenceUrls[index]} alt={`参考图 ${index + 1}`} />
                 <figcaption title={file.name}>{file.name}</figcaption>
+                <TechSelect label={`参考 ${index + 1} 用途`} value={referenceRoles[index] || "auto"} options={[{value:"auto",label:"自动"},{value:"identity",label:"人物身份"},{value:"style",label:"视觉风格"},{value:"layout",label:"构图版式"},{value:"product",label:"产品"}]} onChange={(role) => onReferenceRole(index, role)} disabled={loading} />
                 <button type="button" onClick={() => onRemoveReference(index)} aria-label={`移除参考图 ${file.name}`} disabled={loading}><X size={14} weight="bold" aria-hidden="true" /></button>
               </figure>
             ))}
@@ -111,6 +115,7 @@ export function StartView({
           <CaretDown size={14} aria-hidden="true" />
         </button>
         <div id="advanced-generation-settings" className="advanced-settings-panel" hidden={!settingsOpen}>
+          <label className="candidate-count">同稿候选数（与风格数、页数分开）<input type="number" min="1" max="24" placeholder="自动" value={settings.candidate_count || ""} onChange={(event) => onSetting("candidate_count", event.target.value)} disabled={loading || !canGenerate} /></label>
           <ControlStrip
             settings={settings}
             providers={providers}

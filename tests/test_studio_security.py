@@ -75,7 +75,7 @@ class TestCsrfHttp(unittest.TestCase):
         self.assertEqual(caught.exception.code, 403)
 
     def test_cli_post_still_reaches_business_logic(self):
-        with urlopen(
+        with patch.object(server, "current_studio_providers", return_value=[]), urlopen(
             Request(
                 f"http://127.0.0.1:{self.port}/api/brief",
                 data=b'{"prompt":""}',
@@ -97,7 +97,7 @@ class TestCsrfHttp(unittest.TestCase):
         }
         with patch.object(server, "build_brief", return_value=local_brief), patch.object(
             server, "run_cli"
-        ) as compile_drafts:
+        ) as compile_drafts, patch.object(server, "current_studio_providers", return_value=[]):
             with urlopen(
                 Request(
                     f"http://127.0.0.1:{self.port}/api/brief",
@@ -443,7 +443,10 @@ class TestBatchContainment(unittest.TestCase):
                 "jobs": [],
             },
         }
-        with patch.object(server, "_BATCHES", active), patch.object(server, "_BATCHES_LOADED", True):
+        providers = [{"provider": "grok", "subscription": True, "studio_enabled": True,
+                      "default_model": "grok-imagine-image-2.0"}]
+        with patch.object(server, "_BATCHES", active), patch.object(server, "_BATCHES_LOADED", True), \
+                patch.object(server, "current_studio_providers", return_value=providers):
             with self.assertRaisesRegex(ValueError, "批任务在运行"):
                 server.start_confirm_generate({"jobs": [{"prompt": "synthetic"}]})
 

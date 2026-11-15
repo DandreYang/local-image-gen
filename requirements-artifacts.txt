@@ -1,0 +1,3 @@
+# Optional exact-size local export. Core generation and ingest remain stdlib-only.
+# Python 3.10+ is required for this optional dependency.
+Pillow>=12.2,<14; python_version >= '3.10'

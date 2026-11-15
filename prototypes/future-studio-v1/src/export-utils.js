@@ -34,3 +34,15 @@ export function cropRectForFocus(naturalWidth, naturalHeight, targetRatio, focus
   const fy = Math.min(1, Math.max(0, Number(focus?.y ?? 0.5)));
   return { sx: Math.round((naturalWidth - sw) * fx), sy: Math.round((naturalHeight - sh) * fy), sw, sh };
 }
+
+/** Validate exact, deterministic local processing without touching the source. */
+export function buildExportRequest(item, values) {
+  const width = Number(values.width), height = Number(values.height);
+  if (![width, height].every((value) => Number.isInteger(value) && value >= 1 && value <= 16384) || width * height > 40000000) throw new Error('尺寸须为 1–16384 的整数，总像素不超过 4000 万。');
+  if (!['png','jpeg','webp'].includes(values.format) || !['contain','cover'].includes(values.fit)) throw new Error('请选择支持的格式和适配方式。');
+  if (!/^(transparent|#[0-9a-f]{6})$/i.test(values.background)) throw new Error('背景须为 transparent 或 #RRGGBB。');
+  const quality = Number(values.quality ?? 92);
+  const focus_x = Number(values.focus_x ?? 0.5), focus_y = Number(values.focus_y ?? 0.5);
+  if (!Number.isInteger(quality) || quality < 1 || quality > 100 || ![focus_x,focus_y].every((v) => Number.isFinite(v) && v >= 0 && v <= 1)) throw new Error('质量须为 1–100，焦点须在 0–1 之间。');
+  return {image:item.id,width,height,format:values.format,fit:values.fit,background:values.background,quality,focus_x,focus_y};
+}

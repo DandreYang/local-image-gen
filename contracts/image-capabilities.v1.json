@@ -1,0 +1,895 @@
+{
+  "contract_version": "1.0",
+  "notes": [
+    "Existing model identifiers are compatibility routes, not claims of provider availability.",
+    "Null limits mean unknown; empty option arrays mean unverified or not exposed by this implementation.",
+    "Output limits describe the local implementation; no real provider calls were made to verify these declarations.",
+    "Routing defaults prefer Codex native image generation (official Images 2.6 family as of 2026-11-15). Native service selection is not a pinned API model; the compatibility wire slug is not actual-model evidence."
+  ],
+  "providers": {
+    "grok": {
+      "max_reference_images": 3,
+      "max_outputs_per_call": 10,
+      "aspects": [
+        "1:1",
+        "16:9",
+        "9:16",
+        "4:3",
+        "3:4",
+        "3:2",
+        "2:3",
+        "2:1",
+        "1:2"
+      ],
+      "backgrounds": [],
+      "output_formats": [],
+      "supports_mask": false,
+      "can_pin_model": true,
+      "experimental": false,
+      "studio_allowed": true,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      }
+    },
+    "xai": {
+      "max_reference_images": 3,
+      "max_outputs_per_call": 10,
+      "aspects": [
+        "1:1",
+        "16:9",
+        "9:16",
+        "4:3",
+        "3:4",
+        "3:2",
+        "2:3",
+        "2:1",
+        "1:2"
+      ],
+      "backgrounds": [],
+      "output_formats": [],
+      "supports_mask": false,
+      "can_pin_model": true,
+      "experimental": false,
+      "studio_allowed": true,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      }
+    },
+    "codex": {
+      "max_reference_images": null,
+      "max_outputs_per_call": 1,
+      "aspects": [
+        "1:1"
+      ],
+      "backgrounds": [
+        "opaque"
+      ],
+      "output_formats": [
+        "png"
+      ],
+      "supports_mask": false,
+      "can_pin_model": false,
+      "experimental": true,
+      "studio_allowed": true,
+      "verification": {
+        "status": "implementation_only",
+        "source": "https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/ext/image-generation/src/tool.rs; subscription service model selection is not a pinned checkpoint",
+        "date": "2026-11-15",
+        "real_generation_verified": false
+      },
+      "requested_aspects": [
+        "1:1",
+        "3:2",
+        "2:3"
+      ]
+    },
+    "openai": {
+      "max_reference_images": null,
+      "max_outputs_per_call": 10,
+      "aspects": [
+        "1:1",
+        "3:2",
+        "2:3"
+      ],
+      "backgrounds": [],
+      "output_formats": [],
+      "supports_mask": true,
+      "can_pin_model": true,
+      "experimental": false,
+      "studio_allowed": true,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      }
+    },
+    "gemini": {
+      "max_reference_images": null,
+      "max_outputs_per_call": 1,
+      "aspects": [
+        "1:1",
+        "16:9",
+        "9:16",
+        "4:3",
+        "3:4",
+        "3:2",
+        "2:3",
+        "2:1",
+        "1:2"
+      ],
+      "backgrounds": [],
+      "output_formats": [],
+      "supports_mask": false,
+      "can_pin_model": true,
+      "experimental": false,
+      "studio_allowed": true,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      }
+    },
+    "antigravity": {
+      "max_reference_images": null,
+      "max_outputs_per_call": 1,
+      "aspects": [
+        "1:1",
+        "16:9",
+        "9:16",
+        "4:3",
+        "3:4",
+        "3:2",
+        "2:3",
+        "2:1",
+        "1:2"
+      ],
+      "backgrounds": [],
+      "output_formats": [],
+      "supports_mask": false,
+      "can_pin_model": false,
+      "experimental": true,
+      "studio_allowed": false,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      }
+    },
+    "cursor": {
+      "max_reference_images": null,
+      "max_outputs_per_call": 1,
+      "aspects": [
+        "1:1",
+        "16:9",
+        "9:16",
+        "4:3",
+        "3:4",
+        "3:2",
+        "2:3",
+        "2:1",
+        "1:2"
+      ],
+      "backgrounds": [],
+      "output_formats": [],
+      "supports_mask": false,
+      "can_pin_model": false,
+      "experimental": true,
+      "studio_allowed": false,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      }
+    }
+  },
+  "models": {
+    "codex-native-default": {
+      "provider": "codex",
+      "aliases": [
+        "codex-image",
+        "codex-image-latest",
+        "gpt-image",
+        "gpt-image-2.6"
+      ],
+      "display_name": "GPT Image 2.6（Codex 原生默认）",
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "codex"
+      ],
+      "studio_allowed": true,
+      "model_selection": "provider_default",
+      "model_wire": "gpt-image-2",
+      "image_family": "gpt-image-2.6",
+      "image_family_evidence": "official_announcement",
+      "model_transport": "codex_images",
+      "capability_overrides": {
+        "max_reference_images": 5,
+        "can_pin_model": false,
+        "output_formats": []
+      },
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://openai.com/index/introducing-images-2-6/; https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/codex-api/src/images.rs; local synchronous Images adapter; live account and actual image checkpoint unverified",
+        "date": "2026-11-15",
+        "real_generation_verified": false
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": "Provider-selected native image service; official product family Images 2.6. Compatibility wire model is not a pinned Flare or Sunburst selection.",
+        "replacement": null,
+        "source": "https://openai.com/index/introducing-images-2-6/",
+        "date": "2026-11-15"
+      }
+    },
+    "grok-imagine-image-2.0": {
+      "provider": "grok",
+      "aliases": [
+        "grok-imagine",
+        "grok-imagine-2",
+        "imagine-2",
+        "imagine"
+      ],
+      "resolutions": [
+        "1k",
+        "2k"
+      ],
+      "qualities": [
+        "low",
+        "medium"
+      ],
+      "providers": [
+        "grok",
+        "xai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-15"
+      }
+    },
+    "grok-imagine-image": {
+      "provider": "grok",
+      "aliases": [
+        "grok-imagine-1",
+        "imagine-1"
+      ],
+      "resolutions": [
+        "1k",
+        "2k"
+      ],
+      "qualities": [],
+      "providers": [
+        "grok",
+        "xai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-15"
+      }
+    },
+    "grok-imagine-image-quality": {
+      "provider": "grok",
+      "aliases": [
+        "grok-imagine-quality",
+        "grok-imagine-pro",
+        "imagine-pro",
+        "grok-imagine-image-pro"
+      ],
+      "resolutions": [
+        "1k",
+        "2k"
+      ],
+      "qualities": [],
+      "providers": [
+        "grok",
+        "xai"
+      ],
+      "studio_allowed": false,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      },
+      "lifecycle": {
+        "status": "retired",
+        "reason": "Retired on 2026-11-02; xAI redirects this slug to grok-imagine-image-2.0 with quality low.",
+        "replacement": "grok-imagine-image-2.0",
+        "source": "https://docs.x.ai/developers/migration/imagine-image-quality-nov-2",
+        "date": "2026-11-15"
+      }
+    },
+    "gpt-image-2": {
+      "provider": "codex",
+      "aliases": [],
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "codex",
+        "openai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-15"
+      }
+    },
+    "gpt-image-1": {
+      "provider": "openai",
+      "aliases": [],
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "openai"
+      ],
+      "studio_allowed": false,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      },
+      "lifecycle": {
+        "status": "retired",
+        "reason": "Shut down by OpenAI on 2026-10-23.",
+        "replacement": "gpt-image-2.6-sunburst",
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15"
+      }
+    },
+    "gemini-3.1-flash-image": {
+      "provider": "antigravity",
+      "aliases": [
+        "nano-banana-2",
+        "nano-banana",
+        "gemini-3.1-flash-image-preview",
+        "gemini-flash-image"
+      ],
+      "resolutions": [
+        "1k",
+        "2k",
+        "4k"
+      ],
+      "qualities": [],
+      "providers": [
+        "gemini",
+        "antigravity",
+        "cursor"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-15"
+      }
+    },
+    "gemini-3-pro-image": {
+      "provider": "antigravity",
+      "aliases": [
+        "nano-banana-pro",
+        "gemini-3-pro-image-preview"
+      ],
+      "resolutions": [
+        "1k",
+        "2k",
+        "4k"
+      ],
+      "qualities": [],
+      "providers": [
+        "gemini",
+        "antigravity",
+        "cursor"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "implementation_only",
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-13",
+        "real_generation_verified": false
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "scripts/local_image_gen.py at baseline 50e4611; request fields and local limits only",
+        "date": "2026-11-15"
+      }
+    },
+    "gemini-3.1-flash-lite-image": {
+      "provider": "antigravity",
+      "aliases": [
+        "nano-banana-lite",
+        "gemini-3.1-flash-lite-image-preview"
+      ],
+      "resolutions": [
+        "1k"
+      ],
+      "qualities": [],
+      "providers": [
+        "gemini",
+        "antigravity",
+        "cursor"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://aistudio.google.com/docs/models/gemini-3.1-flash-lite-image",
+        "date": "2026-11-15",
+        "real_generation_verified": false
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "https://aistudio.google.com/docs/models/gemini-3.1-flash-lite-image",
+        "date": "2026-11-15"
+      },
+      "capability_overrides": {
+        "aspects": [
+          "1:1",
+          "16:9",
+          "9:16",
+          "4:3",
+          "3:4",
+          "3:2",
+          "2:3"
+        ]
+      }
+    },
+    "gpt-image-2.6-sunburst": {
+      "provider": "openai",
+      "aliases": [],
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "openai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15",
+        "real_generation_verified": false,
+        "implementation_scope": "Existing raster Images API request fields only; advanced quality, complexity, SVG and GIF options are not exposed."
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15"
+      }
+    },
+    "gpt-image-2.6-flare": {
+      "provider": "openai",
+      "aliases": [],
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "openai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15",
+        "real_generation_verified": false,
+        "implementation_scope": "Existing raster Images API request fields only; advanced quality, complexity, SVG and GIF options are not exposed."
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15"
+      }
+    },
+    "gpt-image-2.5-sunburst": {
+      "provider": "openai",
+      "aliases": [],
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "openai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15",
+        "real_generation_verified": false,
+        "implementation_scope": "Existing raster Images API request fields only; advanced quality, complexity, SVG and GIF options are not exposed."
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15"
+      }
+    },
+    "gpt-image-2.5-flare": {
+      "provider": "openai",
+      "aliases": [],
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "openai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15",
+        "real_generation_verified": false,
+        "implementation_scope": "Existing raster Images API request fields only; advanced quality, complexity, SVG and GIF options are not exposed."
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15"
+      }
+    },
+    "gpt-image-2.5-sunburst-2026-09-08": {
+      "provider": "openai",
+      "aliases": [],
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "openai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15",
+        "real_generation_verified": false,
+        "implementation_scope": "Existing raster Images API request fields only; advanced quality, complexity, SVG and GIF options are not exposed."
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15"
+      }
+    },
+    "gpt-image-2.5-flare-2026-09-08": {
+      "provider": "openai",
+      "aliases": [],
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "openai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15",
+        "real_generation_verified": false,
+        "implementation_scope": "Existing raster Images API request fields only; advanced quality, complexity, SVG and GIF options are not exposed."
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15"
+      }
+    },
+    "gpt-image-2-2026-04-21": {
+      "provider": "openai",
+      "aliases": [],
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "openai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15",
+        "real_generation_verified": false,
+        "implementation_scope": "Existing raster Images API request fields only; advanced quality, complexity, SVG and GIF options are not exposed."
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15"
+      }
+    },
+    "gpt-image-1.5": {
+      "provider": "openai",
+      "aliases": [],
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "openai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15",
+        "real_generation_verified": false,
+        "implementation_scope": "Existing raster Images API request fields only; advanced quality, complexity, SVG and GIF options are not exposed."
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15"
+      }
+    },
+    "gpt-image-1-mini": {
+      "provider": "openai",
+      "aliases": [],
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "openai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15",
+        "real_generation_verified": false,
+        "implementation_scope": "Existing raster Images API request fields only; advanced quality, complexity, SVG and GIF options are not exposed."
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15"
+      }
+    },
+    "chatgpt-image-latest": {
+      "provider": "openai",
+      "aliases": [],
+      "resolutions": [],
+      "qualities": [
+        "low",
+        "medium",
+        "high",
+        "auto"
+      ],
+      "providers": [
+        "openai"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15",
+        "real_generation_verified": false,
+        "implementation_scope": "Existing raster Images API request fields only; advanced quality, complexity, SVG and GIF options are not exposed."
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+        "date": "2026-11-15"
+      },
+      "capability_overrides": {
+        "can_pin_model": false
+      }
+    },
+    "gemini-2.5-flash-image": {
+      "provider": "antigravity",
+      "aliases": [
+        "nano-banana-v1",
+        "gemini-2.5-flash-image-preview"
+      ],
+      "resolutions": [
+        "1k"
+      ],
+      "qualities": [],
+      "providers": [
+        "gemini",
+        "antigravity",
+        "cursor"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://aistudio.google.com/docs/models/gemini-2.5-flash-image",
+        "date": "2026-11-15",
+        "real_generation_verified": false
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": null,
+        "replacement": null,
+        "source": "https://aistudio.google.com/docs/models/gemini-2.5-flash-image",
+        "date": "2026-11-15"
+      },
+      "capability_overrides": {
+        "aspects": [
+          "1:1",
+          "16:9",
+          "9:16",
+          "4:3",
+          "3:4",
+          "3:2",
+          "2:3"
+        ]
+      }
+    },
+    "gemini-nano-banana-2.1": {
+      "provider": "gemini",
+      "aliases": [
+        "nano-banana-2.1"
+      ],
+      "resolutions": [
+        "1k",
+        "2k",
+        "4k"
+      ],
+      "qualities": [],
+      "providers": [
+        "gemini"
+      ],
+      "studio_allowed": true,
+      "verification": {
+        "status": "docs_and_implementation",
+        "source": "https://aistudio.google.com/api-reference/interactions-api/create-interaction; https://aistudio.google.com/docs/image-generation; scripts/gemini_interactions.py and scripts/local_image_gen.py request/parser implementation",
+        "date": "2026-11-15",
+        "real_generation_verified": false
+      },
+      "lifecycle": {
+        "status": "active",
+        "reason": "Synchronous Interactions adapter implemented; account access and visual quality remain unverified.",
+        "replacement": null,
+        "source": "https://aistudio.google.com/docs/image-generation",
+        "date": "2026-11-15"
+      },
+      "capability_overrides": {
+        "max_reference_images": 14,
+        "aspects": [
+          "1:1",
+          "16:9",
+          "9:16",
+          "4:3",
+          "3:4",
+          "3:2",
+          "2:3"
+        ]
+      }
+    }
+  },
+  "defaults": {
+    "auto_provider_order": [
+      "codex",
+      "grok",
+      "gemini",
+      "xai",
+      "openai"
+    ],
+    "models_by_provider": {
+      "grok": "grok-imagine-image-2.0",
+      "xai": "grok-imagine-image-2.0",
+      "codex": "codex-native-default",
+      "openai": "gpt-image-2",
+      "gemini": "gemini-3.1-flash-image",
+      "antigravity": "gemini-3.1-flash-image",
+      "cursor": "gemini-3-pro-image"
+    }
+  }
+}

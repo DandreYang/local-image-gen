@@ -142,7 +142,7 @@ class OptimizeDraftRouteTests(unittest.TestCase):
             "success": True,
             "prompt": {
                 "used": "改写后",
-                "optimize": {"family": "imagine", "text_provider": "grok", "text_model": "grok-4.6", "applied": True},
+                "optimize": {"family": "imagine", "text_provider": "grok", "text_model": "grok-4.6", "applied": True, "calls": 1, "attempts": 1, "attempted_backends": ["grok"]},
             },
         }
         with patch.dict(os.environ, {"LOCAL_IMAGE_GEN_STUDIO_FIXTURE": ""}), patch.object(
@@ -374,7 +374,9 @@ class CodexAspectTests(unittest.TestCase):
         self.assertIn("gpt-image-1", cli.MODEL_CATALOG)
         self.assertFalse(any(row["model"] == "gpt-image-1" for row in rows))
         self.assertTrue(any(row["model"] == "gpt-image-2" and row["provider"] == "codex" for row in rows))
-        self.assertEqual({row["model"] for row in rows if row["provider"] == "openai"}, {"gpt-image-2"})
+        official = {row["model"] for row in rows if row["provider"] == "openai"}
+        self.assertTrue({"gpt-image-2", "gpt-image-2.6-sunburst", "gpt-image-2.6-flare"}.issubset(official))
+        self.assertEqual({row["model"] for row in rows if row["provider"] == "codex"}, {"codex-native-default", "gpt-image-2"})
 
     def test_normalize_rejects_codex_non_square_but_keeps_1_1(self) -> None:
         """Real Codex runs (2026-08-26 / 2026-08-30) came back 1254x1254 whatever was asked."""
@@ -440,7 +442,7 @@ class CodexAspectTests(unittest.TestCase):
         ]
         with patch.dict(os.environ, {"LOCAL_IMAGE_GEN_STUDIO_FIXTURE": ""}):
             self.assertEqual(server.studio_brief_provider("auto", providers, "gpt-image-2"), "codex")
-            self.assertEqual(server.studio_brief_provider("auto", providers, ""), "grok")
+            self.assertEqual(server.studio_brief_provider("auto", providers, ""), "codex")
             self.assertEqual(server.studio_brief_provider("auto", providers, "grok-imagine-image"), "grok")
             self.assertEqual(server.studio_brief_provider("grok", providers, "gpt-image-2"), "grok")
             with patch.object(server, "current_studio_providers", return_value=providers):
