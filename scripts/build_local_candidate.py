@@ -335,9 +335,11 @@ def verify_candidate(path: Path) -> dict:
     archive_path = Path(os.path.abspath(str(path)))
     try:
         before = _regular_stat(archive_path)
-        descriptor = os.open(str(archive_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        descriptor = os.open(str(archive_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
+                             getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
         with os.fdopen(descriptor, "rb") as handle:
-            if _fingerprint(os.fstat(handle.fileno())) != _fingerprint(before):
+            opened = os.fstat(handle.fileno())
+            if _path_fd_identity(opened) != _path_fd_identity(before):
                 raise CandidateError("Candidate ZIP changed before reading")
             directory_offset, declared_count = _preflight(handle)
             with zipfile.ZipFile(handle) as archive:
@@ -379,7 +381,7 @@ def verify_candidate(path: Path) -> dict:
             digest = hashlib.sha256()
             for block in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(block)
-            if (_fingerprint(os.fstat(handle.fileno())) != _fingerprint(before) or
+            if (_fingerprint(os.fstat(handle.fileno())) != _fingerprint(opened) or
                     _fingerprint(_regular_stat(archive_path)) != _fingerprint(before)):
                 raise CandidateError("Candidate ZIP changed while reading")
         return {"success": True, "command": "verify", "archive": str(archive_path), "sha256": digest.hexdigest(),

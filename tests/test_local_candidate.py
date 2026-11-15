@@ -153,7 +153,7 @@ class CandidateTests(unittest.TestCase):
                 self.build()
         self.assertFalse(self.output.exists())
 
-    def test_windows_path_and_descriptor_change_times_can_differ(self):
+    def test_windows_build_and_verify_allow_distinct_path_and_fd_change_times(self):
         original_fstat = os.fstat
         def fstat(fd):
             info = original_fstat(fd)
@@ -164,7 +164,29 @@ class CandidateTests(unittest.TestCase):
             return SimpleNamespace(**fields)
         with patch.object(candidate.sys, "platform", "win32"), patch.object(candidate.os, "fstat", side_effect=fstat):
             data, _ = candidate._read_source(self.root, "LICENSE")
+            built = self.build()
+            verified = candidate.verify_candidate(self.output)
         self.assertEqual(data, (self.root / "LICENSE").read_bytes())
+        self.assertEqual(built["sha256"], verified["sha256"])
+        self.assertEqual(verified["file_count"], len(EXPECTED))
+
+    def test_zip_descriptor_change_time_during_verification_is_rejected(self):
+        self.build()
+        original_fstat = os.fstat
+        calls = 0
+        def fstat(fd):
+            nonlocal calls
+            calls += 1
+            info = original_fstat(fd)
+            fields = {name: getattr(info, name) for name in (
+                "st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")}
+            fields["st_birthtime_ns"] = getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+            if calls > 1:
+                fields["st_ctime_ns"] += 1
+            return SimpleNamespace(**fields)
+        with patch.object(candidate.sys, "platform", "win32"), patch.object(candidate.os, "fstat", side_effect=fstat):
+            with self.assertRaisesRegex(candidate.CandidateError, "ZIP changed while reading"):
+                candidate.verify_candidate(self.output)
 
     def test_descriptor_change_time_during_read_is_rejected(self):
         original_fstat = os.fstat
